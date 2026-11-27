@@ -1,0 +1,22 @@
+# PINN-LSTM 依赖列表
+# 安装：conda activate PINN_test && pip install -r requirements.txt
+
+# 核心依赖
+torch>=2.0.0           # PyTorch（支持 Apple Silicon MPS）
+numpy>=1.24.0          # 数值计算
+pandas>=2.0.0          # 数据处理
+scipy>=1.10.0          # 信号处理（Welch PSD、滤波等）
+
+# 小波分析
+PyWavelets>=1.4.0      # CWT / 小波变换（import pywt）
+
+# 可视化
+matplotlib>=3.7.0      # 绘图
+
+# 工具
+tqdm>=4.65.0           # 进度条（可选）
+
+# 注意：
+# - Apple Silicon 用户：torch 会自动使用 MPS 加速
+# - 如果 MPS 不可用，会自动回退到 CPU
+# - 不需要 CUDA（本代码不使用 GPU）

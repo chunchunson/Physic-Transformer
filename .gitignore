@@ -1,0 +1,22 @@
+# 大数据 / 本地产物（不入库）
+Dataset/
+Data_raw/
+steady_2s/
+checkpoints/
+predictions/
+results/
+result/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.Python
+.venv/
+venv/
+
+# 工具 / IDE
+.cursor/
+.claude/
+.qwen/
+.DS_Store

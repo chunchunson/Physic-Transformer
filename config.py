@@ -1,0 +1,313 @@
+"""
+config.py — 物理常数、双速率窗口与训练超参
+"""
+
+import json
+from pathlib import Path
+
+import torch
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+BASE_DIR = Path(__file__).parent
+DATASET_DIR = BASE_DIR / "Dataset"
+DATA_PROCESSED_DIR = DATASET_DIR / "Processed_dual"
+CONSTANTS_FILE = DATASET_DIR / "PINN_constants.json"
+CUTTING_PARAMS_FILE = DATASET_DIR / "cutting_parameters.csv"
+
+# ---------------------------------------------------------------------------
+# 物理常数（PINN_constants.json）
+# ---------------------------------------------------------------------------
+
+def load_constants():
+    with open(CONSTANTS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+CONSTANTS = load_constants()
+d_m = CONSTANTS["material_constants"]["d_m"]
+d_um = CONSTANTS["material_constants"]["d_um"]
+T_m_K = CONSTANTS["material_constants"]["T_m_K"]
+T_r_K = CONSTANTS["material_constants"]["T_r_K"]
+epsilon_dot_0 = CONSTANTS["material_constants"]["epsilon_dot_0_s"]
+rho = CONSTANTS["material_constants"]["rho_m"]
+b_m = CONSTANTS["material_constants"]["b_m"]
+
+alpha_0_rad = CONSTANTS["geometric_constants"]["alpha_0_rad"]
+r_e_m = CONSTANTS["geometric_constants"]["r_e_m"]
+
+f_alpha = CONSTANTS["volume_fractions"]["f_alpha"]
+f_beta = CONSTANTS["volume_fractions"]["f_beta"]
+
+k_alpha = CONSTANTS["strengthening_coefficients"]["k_alpha"]
+k_beta = CONSTANTS["strengthening_coefficients"]["k_beta"]
+
+C3 = CONSTANTS["ZA_model_parameters"]["C3"]
+C4 = CONSTANTS["ZA_model_parameters"]["C4"]
+C5 = CONSTANTS["ZA_model_parameters"]["C5"]
+C6 = CONSTANTS["ZA_model_parameters"]["C6"]
+n = CONSTANTS["ZA_model_parameters"]["n"]
+a_MPa = CONSTANTS["ZA_model_parameters"]["a_MPa"]
+k_MPa_m05 = CONSTANTS["ZA_model_parameters"]["k_MPa_m05"]
+B_MPa = CONSTANTS["ZA_model_parameters"]["B_MPa"]
+D0_s = CONSTANTS["ZA_model_parameters"]["D0_s"]
+n1 = CONSTANTS["ZA_model_parameters"]["n1"]
+alpha_d_MPa_s = CONSTANTS["ZA_model_parameters"]["alpha_d_MPa_s"]
+
+alpha_g = CONSTANTS["hall_petch_parameters"]["alpha_g"]
+alpha_rho = CONSTANTS["hall_petch_parameters"]["alpha_rho"]
+phi_rad = CONSTANTS["derived_constants"]["shear_angle_rad"]
+
+# ---------------------------------------------------------------------------
+# 双速率窗口（力 10 kHz + 振动原生）
+# 0.15 s 上下文一次预测接下来的 0.05 s。滑窗也是 0.05 s，预测段不重叠。
+# ---------------------------------------------------------------------------
+
+DUAL_DATA_DIR = DATASET_DIR / "Processed_dual"
+DUAL_SPLIT_JSON = DUAL_DATA_DIR / "split_dual.json"
+DUAL_NORM_STATS_JSON = DUAL_DATA_DIR / "normalization_stats_train_dual.json"
+
+FORCE_FS_HZ: float = 10000.0
+CONTEXT_LEN_FC: int = 1500  # 0.15 s
+PRED_LEN_FC: int = 500  # 一次预测接下来的 0.05 s
+TOTAL_LEN_FC: int = CONTEXT_LEN_FC + PRED_LEN_FC
+TRAIN_SLIDE_STEP_FC: int = 500  # 与预测长度相同，训练目标不重叠
+INFER_STRIDE_FC: int = 500  # 验证和测试同样不重叠
+
+USE_FORCE_CHANNEL: str = "Fx"  # 训练仍读 Ft，本次不改模型
+USE_VIB_CHANNEL: str = "vib_x"  # 训练仍读 Vc，与 Ft 不是同一物理方向
+# 测量列从 1 起数，时间列不算。
+# 力第 1 列 Ft=Fx，第 3 列 Fc=Fz；振动第 1 列 Vc=vib_x，第 3 列 Vt=vib_z。
+# 两路是 Fc+Vc、Ft+Vt。
+FORCE_FT_CHANNEL: str = "Fx"
+FORCE_FC_CHANNEL: str = "Fz"
+VIB_VC_CHANNEL: str = "vib_x"
+VIB_VT_CHANNEL: str = "vib_z"
+BATCH_SIZE_DUAL: int = 16
+VIB_RATIO_MODEL: int = 2
+
+# 物理损失固定权重，从第 1 轮起不变。data_driven 不受影响。
+# 上次原始 L_physics≈1.24、L_data≈2e-4～3e-4。λ=0.15 会把物理项放大到数据项的几千倍。
+# 2e-4 使加权物理项和数据项同量级；应变、温度原始损失已经很小，λ=0.01 只作轻约束。
+LAMBDA_PHYSICS: float = 0.08
+LAMBDA_STRAIN: float = 0.001
+LAMBDA_TEMP: float = 0.0001
+PHYSICS_FIXED_WEIGHTS: bool = True
+# 固定权重从第 1 轮生效，选模不再等到课程开启。
+PHYSICS_CURRICULUM_START: int = 1
+
+# 只留在运行名里。解码器不读未来真实力。
+SS_FINAL_RATIO: float = 0.2
+
+BEST_METRIC_PHYSICS: str = "data"
+EARLY_STOPPING_METRIC_PHYSICS: str = "data"
+DROPOUT: float = 0.15
+WEIGHT_DECAY: float = 1e-4
+EARLY_STOPPING_PATIENCE: int = 50
+EARLY_STOPPING_MIN_DELTA: float = 1e-6
+VARIANCE_PENALTY_WEIGHT: float = 0.15
+
+# ---------------------------------------------------------------------------
+# 训练循环读取的超参。窗口长度用上面的 CONTEXT_LEN_FC 等常量。
+# ---------------------------------------------------------------------------
+
+HYPERPARAMS = {
+    "training_mode": "physics_guided",
+    "lambda_data": 1.0,
+    "lambda_temp_ref_coeff": 1.0,
+    "lambda_physics": LAMBDA_PHYSICS,
+    "lambda_strain": LAMBDA_STRAIN,
+    "lambda_temp": LAMBDA_TEMP,
+    "physics_fixed_weights": PHYSICS_FIXED_WEIGHTS,
+    "physics_curriculum_start": PHYSICS_CURRICULUM_START,
+    "batch_size": BATCH_SIZE_DUAL,
+    "lr": 0.0008,
+    "max_epochs": 500,
+    "grad_clip": 3.0,
+    "dropout": 0.15,
+    "weight_decay": 1e-4,
+    "early_stopping_patience": 50,
+    "early_stopping_min_delta": 1e-6,
+    "use_variance_penalty": True,
+    "variance_penalty_weight": 0.15,
+}
+
+F_C_MIN = 0.385845
+F_C_MAX = 1.611063
+
+T_MIN = T_r_K          # 室温下界，与 sigmoid 映射一致
+T_MAX = 1200.0
+
+ALPHA_P_MIN = 1.0
+ALPHA_P_MAX = 5.0
+
+V_F_MIN = 1.0          # mm/min，实验范围
+V_F_MAX = 2.0
+
+N_RPM_MIN = 800.0
+N_RPM_MAX = 1500.0
+
+EPS_MIN = 0.2
+EPS_MAX = 2.5
+
+T_REF_K = 700.0
+LAMBDA_TEMP_REF_COEFF = 1.0
+
+# 温度参考。进给量按 μm；热量分配没有实测，只作可调常数。
+HEAT_TO_CHIP: float = 0.8
+TC4_RHO_KG_M3: float = 4430.0
+TC4_CP_J_KG_K: float = 526.0
+# 网络给出的应变率限制。10e5 = 1e6 s^-1。
+EPS_DOT_MIN: float = 10.0
+EPS_DOT_MAX: float = 1.0e6
+
+
+def eps_span() -> float:
+    return float(EPS_MAX - EPS_MIN)
+
+
+def eps_phys_from_unit(eps_unit):
+    """head ε 输出 [0,1] → 物理应变。"""
+    span = EPS_MAX - EPS_MIN
+    if isinstance(eps_unit, torch.Tensor):
+        return EPS_MIN + eps_unit * span
+    return EPS_MIN + eps_unit * span
+
+
+def eps_unit_from_phys(eps_abs):
+    """物理应变 → [0,1]（供 L_strain / context 占位）。"""
+    span = max(eps_span(), 1e-12)
+    if isinstance(eps_abs, torch.Tensor):
+        return (eps_abs - EPS_MIN) / span
+    return (eps_abs - EPS_MIN) / span
+
+
+def temp_phys_from_unit(T_unit):
+    """head T 输出 [0,1] → 物理温度 (K)。"""
+    span = T_MAX - T_MIN
+    if isinstance(T_unit, torch.Tensor):
+        return T_MIN + T_unit * span
+    return T_MIN + T_unit * span
+
+
+def temp_unit_from_phys(T_abs):
+    """物理温度 (K) → [0,1]。"""
+    span = max(float(T_MAX - T_MIN), 1e-12)
+    if isinstance(T_abs, torch.Tensor):
+        return (T_abs - T_MIN) / span
+    return (T_abs - T_MIN) / span
+
+
+def get_lambdas(epoch: int) -> dict:
+    """物理损失权重。固定值，不随 epoch 变化；data_driven 时三项全程为 0。"""
+    del epoch
+    if HYPERPARAMS.get("training_mode", "physics_guided") == "data_driven":
+        return {
+            "lambda_data": 1.0,
+            "lambda_physics": 0.0,
+            "lambda_strain": 0.0,
+            "lambda_temp": 0.0,
+            "lambda_temp_range": 0.0,
+            "lambda_temp_cont": 0.0,
+        }
+
+    lam_p = float(HYPERPARAMS.get("lambda_physics", LAMBDA_PHYSICS))
+    lam_s = float(HYPERPARAMS.get("lambda_strain", LAMBDA_STRAIN))
+    lam_t = float(HYPERPARAMS.get("lambda_temp", LAMBDA_TEMP))
+    return {
+        "lambda_data": 1.0,
+        "lambda_physics": lam_p,
+        "lambda_strain": lam_s,
+        "lambda_temp": lam_t,
+        "lambda_temp_range": lam_t,
+        "lambda_temp_cont": 0.0,
+    }
+
+
+def training_mode() -> str:
+    return str(HYPERPARAMS.get("training_mode", "physics_guided"))
+
+
+def set_training_mode(mode: str) -> None:
+    if mode not in ("data_driven", "physics_guided"):
+        raise ValueError(f"training_mode 须为 data_driven 或 physics_guided，收到: {mode}")
+    HYPERPARAMS["training_mode"] = mode
+
+
+def get_selection_metric(mode: str | None = None) -> str:
+    m = mode or training_mode()
+    if m == "physics_guided":
+        return str(HYPERPARAMS.get("best_metric_physics", BEST_METRIC_PHYSICS))
+    return "data"
+
+
+def get_early_stopping_metric(mode: str | None = None) -> str:
+    m = mode or training_mode()
+    if m == "physics_guided":
+        return str(HYPERPARAMS.get("early_stopping_metric_physics", EARLY_STOPPING_METRIC_PHYSICS))
+    return "data"
+
+
+def _physics_run_tag(mode: str) -> str:
+    if mode != "physics_guided":
+        return ""
+    text = f"{LAMBDA_PHYSICS:g}".replace(".", "p")
+    return f"_lp{text}"
+
+
+def get_run_name(mode: str | None = None) -> str:
+    m = mode or training_mode()
+    return (
+        f"transformer_dual_{m}_c{CONTEXT_LEN_FC}"
+        f"p{PRED_LEN_FC}_r{VIB_RATIO_MODEL}_ss{SS_FINAL_RATIO}"
+        f"{_physics_run_tag(m)}"
+    )
+
+
+def get_checkpoint_dir(base_dir: Path | None = None) -> Path:
+    root = Path(base_dir) if base_dir is not None else BASE_DIR
+    return root / "checkpoints" / get_run_name()
+
+
+def get_predictions_dir(base_dir: Path | None = None) -> Path:
+    root = Path(base_dir) if base_dir is not None else BASE_DIR
+    return root / "predictions" / get_run_name()
+
+
+def get_figures_dir(base_dir: Path | None = None) -> Path:
+    root = Path(base_dir) if base_dir is not None else BASE_DIR
+    return root / "results" / "figures_data" / get_run_name()
+
+
+def get_evaluation_report_path(base_dir: Path | None = None) -> Path:
+    root = Path(base_dir) if base_dir is not None else BASE_DIR
+    mode = training_mode()
+    return (
+        root
+        / "results"
+        / f"transformer_evaluation_report_dual_{mode}_p{PRED_LEN_FC}{_physics_run_tag(mode)}.json"
+    )
+
+
+def print_config_dual() -> None:
+    hp = HYPERPARAMS
+    print(
+        f"mode={hp['training_mode']} | run={get_run_name()} | "
+        f"window={CONTEXT_LEN_FC}->{PRED_LEN_FC} slide={TRAIN_SLIDE_STEP_FC} | "
+        f"batch={hp['batch_size']} epochs={hp['max_epochs']} lr={hp['lr']}"
+    )
+    if hp["training_mode"] == "physics_guided":
+        print(
+            f"lambda physics={LAMBDA_PHYSICS:g} "
+            f"strain={LAMBDA_STRAIN:g} temp={LAMBDA_TEMP:g}"
+        )
+
+
+def print_config() -> None:
+    print(f"device={device}")
+    print_config_dual()
+
+
+if __name__ == "__main__":
+    print_config()
