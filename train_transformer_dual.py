@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-train_transformer_dual.py — 双速率力–振 Seq2Seq 训练（1500→500 @ 10 kHz）
+train_transformer_dual.py — 双速率 c/t 双通道 Seq2Seq 训练（1500→500 @ 10 kHz）
 """
 
 from __future__ import annotations
@@ -13,14 +13,14 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from typing import Dict, Tuple
 
 import numpy as np
 import torch
 import torch.optim as optim
 
 import config
-
-from data_loader_dual import create_dataloaders_dual
+from data_loader_dual import FORCE_NPZ_KEYS, VIB_NPZ_KEYS, create_dataloaders_dual
 from diagnose_transformer_dual import (
     DiagnosisAbort,
     append_epoch_log,
@@ -31,7 +31,7 @@ from diagnose_transformer_dual import (
 )
 from loss import L_total
 from model_transformer_dual import PINN_Transformer_Dual, count_parameters
-from scaler import FeatureScaler
+from scaler import FORCE_CHANNELS, VIB_CHANNELS, FeatureScaler
 
 _REPO_ROOT = Path(__file__).parent
 
@@ -60,9 +60,7 @@ def _batch_dt(batch) -> float | None:
     dt = batch.get("dt")
     if dt is None:
         return None
-    if isinstance(dt, torch.Tensor):
-        return float(dt.reshape(-1)[0].item())
-    return float(dt)
+    return float(dt.reshape(-1)[0].item()) if isinstance(dt, torch.Tensor) else float(dt)
 
 
 def _compute_loss(
@@ -72,51 +70,40 @@ def _compute_loss(
     scaler: FeatureScaler,
     tf_ratio: float | None = None,
 ):
-    if tf_ratio is None:
-        tf_ratio = 1.0
     del tf_ratio
-    # 一次预测 0.05 s。未来真实力只在 F_c_tgt 里。
-    F_c_pred, eps_unit, T_unit, epsilon_dot = model(batch, tf_ratio=1.0)
+    force_pred, eps_unit, T_unit, epsilon_dot = model(batch, tf_ratio=1.0)
     epsilon_pred_abs = config.eps_phys_from_unit(eps_unit)
     loss, losses_dict = L_total(
-        F_c_pred=F_c_pred,
+        force_pred=force_pred,
         epsilon_pred=epsilon_pred_abs,
         epsilon_pred_norm=eps_unit,
         T_pred=T_unit,
-        F_c_true=batch["F_c_tgt"],
+        force_true=batch["force_tgt"],
         alpha_p_um=batch["alpha_p_um"].squeeze(-1),
         loss_mask=None,
         dt=_batch_dt(batch),
         use_variance_penalty=config.HYPERPARAMS.get("use_variance_penalty", False),
         epoch=epoch,
-        f_c_min=scaler.F_c_min,
-        f_c_max=scaler.F_c_max,
+        force_min=scaler.force_min,
+        force_max=scaler.force_max,
         epsilon_dot=epsilon_dot,
         T_ref_K=batch["T_ref_K"].squeeze(-1),
     )
-    return loss, losses_dict, F_c_pred
+    return loss, losses_dict, force_pred
 
 
 def _physics_compliance_score(ld: dict) -> float:
-    return (
-        float(ld.get("physics", 0.0))
-        + float(ld.get("strain", 0.0))
-        + float(ld.get("temp", 0.0))
-    )
+    return float(ld.get("physics", 0.0)) + float(ld.get("strain", 0.0)) + float(ld.get("temp", 0.0))
 
 
 def _metric_from_breakdown(ld: dict, metric: str) -> float:
-    if metric == "data":
-        return float(ld.get("data", float("inf")))
-    return float(ld.get("total", float("inf")))
+    return float(ld.get("data" if metric == "data" else "total", float("inf")))
 
 
 def _phys_to_data_ratio(ld: dict) -> float:
     w_data = float(ld.get("w_data", 0.0))
-    w_phys = float(ld.get("w_physics", 0.0))
-    w_strain = float(ld.get("w_strain", 0.0))
-    w_temp = float(ld.get("w_temp", 0.0))
-    return (w_phys + w_strain + w_temp) / max(w_data, 1e-12)
+    w_phys = float(ld.get("w_physics", 0.0)) + float(ld.get("w_strain", 0.0)) + float(ld.get("w_temp", 0.0))
+    return w_phys / max(w_data, 1e-12)
 
 
 def _enrich_loss_breakdown(ld: dict) -> dict:
@@ -129,9 +116,9 @@ def _format_loss_breakdown(ld: dict) -> str:
     total = float(ld.get("total", 0.0))
     ratio = ld.get("phys_to_data_ratio", _phys_to_data_ratio(ld))
     return (
-        f"raw[data={ld.get('data', 0):.6f} phys={ld.get('physics', 0):.4f} "
-        f"strain={ld.get('strain', 0):.6f} temp={ld.get('temp', 0):.6f}] | "
-        f"w[data={ld.get('w_data', 0):.6f} phys={ld.get('w_physics', 0):.4f} "
+        f"raw[data={ld.get('data', 0):.6f} (Fc={ld.get('data_fc', 0):.6f} Ft={ld.get('data_ft', 0):.6f}) "
+        f"phys={ld.get('physics', 0):.4f} strain={ld.get('strain', 0):.6f} temp={ld.get('temp', 0):.6f}] | "
+        f"w[data={ld.get('w_data', 0):.6f} phys={ld.get('w_physics', 0):.5f} "
         f"strain={ld.get('w_strain', 0):.6f} temp={ld.get('w_temp', 0):.6f}] | "
         f"phys/data={ratio:.2f} | total={total:.6f}"
     )
@@ -150,68 +137,127 @@ def _as_numpy(x) -> np.ndarray:
 
 
 def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    if y_true.size == 0:
-        return float("nan")
-    return float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+    return float(np.sqrt(np.mean((y_true - y_pred) ** 2))) if y_true.size else float("nan")
+
+
+def _nanmean_safe(vals) -> float:
+    values = np.asarray(vals)
+    ok = values[np.isfinite(values)]
+    return float(np.mean(ok)) if ok.size else float("nan")
 
 
 @torch.no_grad()
-def validate(model, val_loader, epoch: int, scaler: FeatureScaler):
+def validate(model, val_loader, epoch: int, scaler: FeatureScaler) -> Tuple[float, Dict, Dict[str, float]]:
     model.eval()
     losses = []
     loss_dicts = []
     y_true_all: list[np.ndarray] = []
     y_pred_all: list[np.ndarray] = []
-    y_persist_all: list[np.ndarray] = []
-    true_n_all: list[np.ndarray] = []
-    pred_n_all: list[np.ndarray] = []
-    per_n_all: list[np.ndarray] = []
+    per_file: dict[str, dict[str, list[np.ndarray]]] = {}
+
     for batch in val_loader:
-        batch = {
-            k: v.to(config.device) if hasattr(v, "to") else v for k, v in batch.items()
-        }
-        loss, ld, F_c_pred = _compute_loss(model, batch, epoch, scaler, tf_ratio=1.0)
+        batch = {k: v.to(config.device) if hasattr(v, "to") else v for k, v in batch.items()}
+        loss, ld, force_pred = _compute_loss(model, batch, epoch, scaler)
         losses.append(loss.item())
         loss_dicts.append(ld)
-        y_true = batch["F_c_tgt"].detach().cpu().numpy()
-        y_pred = F_c_pred.detach().cpu().numpy()
-        y_true_all.append(y_true.reshape(-1))
-        y_pred_all.append(y_pred.reshape(-1))
-        # persistence：上下文最后一个真实力铺满这 0.05 s
-        last_ctx = batch["F_c_ctx"][:, -1:].detach().cpu().numpy()
-        y_per = np.repeat(last_ctx, y_true.shape[1], axis=1)
-        y_persist_all.append(y_per.reshape(-1))
-        true_n_all.append(_as_numpy(scaler.denormalize_F_c(batch["F_c_tgt"])).reshape(-1))
-        pred_n_all.append(_as_numpy(scaler.denormalize_F_c(F_c_pred)).reshape(-1))
-        last_n = _as_numpy(scaler.denormalize_F_c(batch["F_c_ctx"][:, -1:]))
-        per_n_all.append(np.repeat(last_n, y_true.shape[1], axis=1).reshape(-1))
+
+        y_true = batch["force_tgt"].detach().cpu().numpy()  # [B, pl, 2]
+        y_pred = force_pred.detach().cpu().numpy()
+        pl = y_true.shape[1]
+        y_true_all.append(y_true.reshape(-1, 2))
+        y_pred_all.append(y_pred.reshape(-1, 2))
+
+        last_ctx = batch["force_ctx"][:, -1:, :].detach().cpu().numpy()  # [B, 1, 2]
+        last_n = _as_numpy(scaler.denormalize_force(batch["force_ctx"][:, -1:, :]))
+        batch_arrays = {
+            "yt": y_true,
+            "yp": y_pred,
+            "yper": np.repeat(last_ctx, pl, axis=1),
+            "tn": _as_numpy(scaler.denormalize_force(batch["force_tgt"])),
+            "pn": _as_numpy(scaler.denormalize_force(force_pred)),
+            "pern": np.repeat(last_n, pl, axis=1),
+        }
+        file_names = batch.get("file_name")
+        if file_names is None:
+            file_names = ["__unknown__"] * y_true.shape[0]
+        for i, fn in enumerate(file_names):
+            bucket = per_file.setdefault(str(fn), {key: [] for key in batch_arrays})
+            for key, values in batch_arrays.items():
+                bucket[key].append(values[i])
+
     avg = float(np.mean(losses)) if losses else float("inf")
     keys = loss_dicts[0].keys() if loss_dicts else []
     avg_dict = {k: float(np.mean([d[k] for d in loss_dicts])) for k in keys}
+
     if y_true_all:
-        yt = np.concatenate(y_true_all)
-        yp = np.concatenate(y_pred_all)
-        yper = np.concatenate(y_persist_all)
-        val_r2 = _r2_score(yt, yp)
-        persist_r2 = _r2_score(yt, yper)
+        file_metrics = []
+        for bucket in per_file.values():
+            yt, yp, yper, tn, pn, pern = (
+                np.concatenate(bucket[key], axis=0)
+                for key in ("yt", "yp", "yper", "tn", "pn", "pern")
+            )
+            file_metrics.append({
+                "r2_fc": _r2_score(yt[:, 0], yp[:, 0]),
+                "r2_ft": _r2_score(yt[:, 1], yp[:, 1]),
+                "per_r2_fc": _r2_score(yt[:, 0], yper[:, 0]),
+                "per_r2_ft": _r2_score(yt[:, 1], yper[:, 1]),
+                "rmse_fc": _rmse(tn[:, 0], pn[:, 0]),
+                "rmse_ft": _rmse(tn[:, 1], pn[:, 1]),
+                "rmse_per_fc": _rmse(tn[:, 0], pern[:, 0]),
+                "rmse_per_ft": _rmse(tn[:, 1], pern[:, 1]),
+            })
+        file_means = {
+            key: _nanmean_safe([scores[key] for scores in file_metrics])
+            for key in file_metrics[0]
+        }
+        r2_fc, r2_ft = file_means["r2_fc"], file_means["r2_ft"]
+        per_r2_fc, per_r2_ft = file_means["per_r2_fc"], file_means["per_r2_ft"]
+        rmse_fc, rmse_ft = file_means["rmse_fc"], file_means["rmse_ft"]
+        rmse_per_fc, rmse_per_ft = file_means["rmse_per_fc"], file_means["rmse_per_ft"]
+        val_r2 = _nanmean_safe([r2_fc, r2_ft])
+        persist_r2 = _nanmean_safe([per_r2_fc, per_r2_ft])
         delta_r2 = float(val_r2 - persist_r2) if np.isfinite(val_r2) and np.isfinite(persist_r2) else float("nan")
-        pred_std = float(np.std(yp))
-        rmse = _rmse(np.concatenate(true_n_all), np.concatenate(pred_n_all))
-        rmse_persist = _rmse(np.concatenate(true_n_all), np.concatenate(per_n_all))
+        rmse = _nanmean_safe([rmse_fc, rmse_ft])
+        rmse_persist = _nanmean_safe([rmse_per_fc, rmse_per_ft])
+
+        yt_all = np.concatenate(y_true_all, axis=0)
+        yp_all = np.concatenate(y_pred_all, axis=0)
+        pooled_val_r2 = _nanmean_safe([
+            _r2_score(yt_all[:, 0], yp_all[:, 0]),
+            _r2_score(yt_all[:, 1], yp_all[:, 1]),
+        ])
+        pred_std = float(min(np.std(yp_all[:, 0]), np.std(yp_all[:, 1])))
+        metrics = {
+            "val_r2": val_r2,
+            "pooled_val_r2": pooled_val_r2,
+            "val_r2_fc": r2_fc,
+            "val_r2_ft": r2_ft,
+            "persist_r2": persist_r2,
+            "delta_r2": delta_r2,
+            "pred_std": pred_std,
+            "rmse": rmse,
+            "rmse_fc": rmse_fc,
+            "rmse_ft": rmse_ft,
+            "rmse_persist": rmse_persist,
+            "rmse_persist_fc": rmse_per_fc,
+            "rmse_persist_ft": rmse_per_ft,
+        }
     else:
-        val_r2 = float("nan")
-        persist_r2 = float("nan")
-        delta_r2 = float("nan")
-        pred_std = float("nan")
-        rmse = float("nan")
-        rmse_persist = float("nan")
-    return avg, avg_dict, val_r2, persist_r2, delta_r2, pred_std, rmse, rmse_persist
+        metrics = {
+            k: float("nan")
+            for k in (
+                "val_r2", "pooled_val_r2", "val_r2_fc", "val_r2_ft", "persist_r2", "delta_r2",
+                "pred_std", "rmse", "rmse_fc", "rmse_ft", "rmse_persist",
+                "rmse_persist_fc", "rmse_persist_ft",
+            )
+        }
+    return avg, avg_dict, metrics
 
 
 def train(*, skip_diagnose: bool = False) -> None:
     print("=" * 70)
     print(
-        "PINN-Transformer Dual 训练"
+        f"PINN-Transformer Dual (c/t 双通道) 训练"
         f"（{config.CONTEXT_LEN_FC}→{config.PRED_LEN_FC}，滑窗 {config.TRAIN_SLIDE_STEP_FC}）"
     )
     print("=" * 70)
@@ -237,6 +283,7 @@ def train(*, skip_diagnose: bool = False) -> None:
         print("[WARN] 已跳过开训诊断")
     else:
         run_preflight(model, train_loader, val_loader, scaler, save_dir=output_dir)
+
     steps_per_epoch = max(len(train_loader), 1)
     optimizer = optim.AdamW(
         model.parameters(),
@@ -259,9 +306,13 @@ def train(*, skip_diagnose: bool = False) -> None:
         f"每 epoch {steps_per_epoch} batch，"
         f"OneCycleLR 总步数={steps_per_epoch * config.HYPERPARAMS['max_epochs']}"
     )
-    print(f"F_c 范围：[{scaler.F_c_min:.4f}, {scaler.F_c_max:.4f}] N")
     print(
-        f"vib_x 范围：[{scaler.vib_min['x']:.4g}, {scaler.vib_max['x']:.4g}]"
+        f"力范围：Fc=[{scaler.force_min['Fc']:.4f}, {scaler.force_max['Fc']:.4f}] N, "
+        f"Ft=[{scaler.force_min['Ft']:.4f}, {scaler.force_max['Ft']:.4f}] N"
+    )
+    print(
+        f"振范围：Vc=[{scaler.vib_min['Vc']:.4g}, {scaler.vib_max['Vc']:.4g}], "
+        f"Vt=[{scaler.vib_min['Vt']:.4g}, {scaler.vib_max['Vt']:.4g}]"
     )
 
     history = {
@@ -273,9 +324,14 @@ def train(*, skip_diagnose: bool = False) -> None:
         "train_data_losses": [],
         "val_data_losses": [],
         "val_r2_scores": [],
+        "val_pooled_r2_scores": [],
+        "val_r2_fc_scores": [],
+        "val_r2_ft_scores": [],
         "val_persist_r2_scores": [],
         "val_delta_r2_vs_persist": [],
         "val_rmse_h005": [],
+        "val_rmse_fc_h005": [],
+        "val_rmse_ft_h005": [],
         "val_rmse_persist_h005": [],
         "train_loss_breakdown": [],
         "val_loss_breakdown": [],
@@ -285,7 +341,7 @@ def train(*, skip_diagnose: bool = False) -> None:
         "best_val_loss": float("inf"),
         "best_epoch_data": 0,
         "best_val_data_loss": float("inf"),
-        "best_epoch_data_all": 0,  # 含物理开训前，仅诊断
+        "best_epoch_data_all": 0,
         "best_val_data_loss_all": float("inf"),
         "best_epoch_total": 0,
         "best_val_total_loss": float("inf"),
@@ -299,20 +355,18 @@ def train(*, skip_diagnose: bool = False) -> None:
             "slide_step": config.TRAIN_SLIDE_STEP_FC,
             "infer_stride": config.INFER_STRIDE_FC,
             "vib_ratio_model": config.VIB_RATIO_MODEL,
-            "force_channel": config.USE_FORCE_CHANNEL,
-            "vib_channel": config.USE_VIB_CHANNEL,
+            "force_channels": list(FORCE_CHANNELS),
+            "vib_channels": list(VIB_CHANNELS),
+            "channel_map": {**FORCE_NPZ_KEYS, **VIB_NPZ_KEYS},
         },
     }
     selection_metric = config.get_selection_metric()
     es_metric = config.get_early_stopping_metric()
     mode = config.training_mode()
     physics_start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
-    # physics_guided：仅物理开训后的 epoch 可竞争 best.pt / 早停；对照组全程可竞争
     select_from_epoch = physics_start if mode == "physics_guided" else 1
     history["select_from_epoch"] = select_from_epoch
-    history["selection_rule"] = (
-        f"val {selection_metric}; eligible only if epoch>={select_from_epoch}"
-    )
+    history["selection_rule"] = f"val {selection_metric}; eligible only if epoch>={select_from_epoch}"
 
     best_val_sel = float("inf")
     best_val_data = float("inf")
@@ -321,10 +375,11 @@ def train(*, skip_diagnose: bool = False) -> None:
     best_val_physics = float("inf")
     patience = 0
     es_patience = int(config.HYPERPARAMS["early_stopping_patience"])
-    print(
-        f"选模/早停指标={selection_metric}，patience={es_patience}，"
-        f"可竞争 epoch>={select_from_epoch}（mode={mode}）"
-    )
+    print(f"选模/早停指标={selection_metric}，patience={es_patience}，可竞争 epoch>={select_from_epoch}（mode={mode}）")
+
+    diag_log_path = output_dir / "diagnosis_epoch.jsonl"
+    if diag_log_path.exists():
+        diag_log_path.unlink()
 
     t0 = time.time()
     for epoch in range(1, config.HYPERPARAMS["max_epochs"] + 1):
@@ -336,17 +391,12 @@ def train(*, skip_diagnose: bool = False) -> None:
         grad_norms: list[float] = []
 
         for batch_i, batch in enumerate(train_loader):
-            batch = {
-                k: v.to(config.device) if hasattr(v, "to") else v
-                for k, v in batch.items()
-            }
+            batch = {k: v.to(config.device) if hasattr(v, "to") else v for k, v in batch.items()}
             optimizer.zero_grad()
             loss, ld, _ = _compute_loss(model, batch, epoch, scaler)
             assert_finite_loss(loss, epoch=epoch, batch_i=batch_i)
             loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), config.HYPERPARAMS["grad_clip"]
-            )
+            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), config.HYPERPARAMS["grad_clip"])
             gn_f = float(gn.item()) if torch.is_tensor(gn) else float(gn)
             assert_finite_grad(gn_f, epoch=epoch, batch_i=batch_i)
             optimizer.step()
@@ -356,55 +406,53 @@ def train(*, skip_diagnose: bool = False) -> None:
             grad_norms.append(gn_f)
 
         train_loss = float(np.mean(batch_losses))
-        (
-            val_loss,
-            val_dict,
-            val_r2,
-            persist_r2,
-            delta_r2,
-            pred_std,
-            rmse,
-            rmse_persist,
-        ) = validate(model, val_loader, epoch, scaler)
+        val_loss, val_dict, vm = validate(model, val_loader, epoch, scaler)
         train_avg_dict = (
-            {
-                k: float(np.mean([d[k] for d in train_loss_dicts]))
-                for k in train_loss_dicts[0]
-            }
+            {k: float(np.mean([d[k] for d in train_loss_dicts])) for k in train_loss_dicts[0]}
             if train_loss_dicts
             else {}
         )
         train_data = float(train_avg_dict.get("data", train_loss))
         val_data = float(val_dict.get("data", val_loss))
+
         history["train_losses"].append(train_loss)
         history["val_losses"].append(val_loss)
         history["train_data_losses"].append(train_data)
         history["val_data_losses"].append(val_data)
-        history["val_r2_scores"].append(val_r2)
-        history["val_persist_r2_scores"].append(persist_r2)
-        history["val_delta_r2_vs_persist"].append(delta_r2)
-        history["val_rmse_h005"].append(rmse)
-        history["val_rmse_persist_h005"].append(rmse_persist)
+        history["val_r2_scores"].append(vm["val_r2"])
+        history["val_pooled_r2_scores"].append(vm["pooled_val_r2"])
+        history["val_r2_fc_scores"].append(vm["val_r2_fc"])
+        history["val_r2_ft_scores"].append(vm["val_r2_ft"])
+        history["val_persist_r2_scores"].append(vm["persist_r2"])
+        history["val_delta_r2_vs_persist"].append(vm["delta_r2"])
+        history["val_rmse_h005"].append(vm["rmse"])
+        history["val_rmse_fc_h005"].append(vm["rmse_fc"])
+        history["val_rmse_ft_h005"].append(vm["rmse_ft"])
+        history["val_rmse_persist_h005"].append(vm["rmse_persist"])
         history["train_loss_breakdown"].append(_enrich_loss_breakdown(train_avg_dict))
         history["val_loss_breakdown"].append(_enrich_loss_breakdown(val_dict))
+
         mean_grad = float(np.mean(grad_norms)) if grad_norms else float("nan")
         diag_checks = check_epoch_health(
             epoch=epoch,
             train_ld=train_avg_dict,
             val_ld=val_dict,
-            val_r2=val_r2,
-            persist_r2=persist_r2,
+            val_r2=vm["val_r2"],
+            persist_r2=vm["persist_r2"],
             mean_grad_norm=mean_grad,
-            fc_pred_std=pred_std,
+            force_pred_std=vm["pred_std"],
         )
         append_epoch_log(
-            output_dir / "diagnosis_epoch.jsonl",
+            diag_log_path,
             epoch,
             diag_checks,
             {
-                "val_r2": val_r2,
-                "persist_r2": persist_r2,
-                "delta_r2": delta_r2,
+                "val_r2": vm["val_r2"],
+                "pooled_val_r2": vm["pooled_val_r2"],
+                "val_r2_fc": vm["val_r2_fc"],
+                "val_r2_ft": vm["val_r2_ft"],
+                "persist_r2": vm["persist_r2"],
+                "delta_r2": vm["delta_r2"],
                 "mean_grad_norm": mean_grad,
             },
         )
@@ -412,12 +460,12 @@ def train(*, skip_diagnose: bool = False) -> None:
         lam = config.get_lambdas(epoch)
         print(
             f"Epoch {epoch:4d} | total train/val={train_loss:.6f}/{val_loss:.6f} | "
-            f"data train/val={train_data:.6f}/{val_data:.6f} | "
-            f"R2={val_r2:.4f} (persist={persist_r2:.4f}, Δ={delta_r2:+.4f}) | "
-            f"RMSE 0.05s={rmse:.4f}/{rmse_persist:.4f} N | "
-            f"tf={tf_ratio:.2f} | "
-            f"lam=[{lam['lambda_physics']:.4f},{lam['lambda_strain']:.4f},"
-            f"{lam['lambda_temp_range']:.4f}]"
+            f"data={train_data:.6f}/{val_data:.6f} | "
+            f"R2={vm['val_r2']:.4f} (Fc={vm['val_r2_fc']:.4f}, Ft={vm['val_r2_ft']:.4f}, "
+            f"persist={vm['persist_r2']:.4f}, Δ={vm['delta_r2']:+.4f}) | "
+            f"RMSE Fc={vm['rmse_fc']:.4f}/{vm['rmse_persist_fc']:.4f} "
+            f"Ft={vm['rmse_ft']:.4f}/{vm['rmse_persist_ft']:.4f} N | "
+            f"lam=[{lam['lambda_physics']:.4g},{lam['lambda_strain']:.4g},{lam['lambda_temp_range']:.4g}]"
         )
         print(f"  train | {_format_loss_breakdown(train_avg_dict)}")
         print(f"  val   | {_format_loss_breakdown(val_dict)}")
@@ -432,17 +480,13 @@ def train(*, skip_diagnose: bool = False) -> None:
         improved_phys = eligible and (val_phys < best_val_physics - min_delta)
         best_pt_path = output_dir / "best.pt"
 
-        # 全程诊断：物理开训前的最优 data（不写入 best.pt）
         if val_data < best_val_data_all - min_delta:
             best_val_data_all = val_data
             history["best_epoch_data_all"] = epoch
             history["best_val_data_loss_all"] = best_val_data_all
 
         if epoch == select_from_epoch and mode == "physics_guided":
-            print(
-                f"  >> 选模窗口开启：epoch>={select_from_epoch}，"
-                f"此后用 val {selection_metric} 竞争 best.pt / 早停"
-            )
+            print(f"  >> 选模窗口开启：epoch>={select_from_epoch}，此后用 val {selection_metric} 竞争 best.pt / 早停")
 
         if improved_data:
             best_val_data = val_data
@@ -485,9 +529,11 @@ def train(*, skip_diagnose: bool = False) -> None:
                     "val_loss_total": val_loss,
                     "val_loss_data": val_data,
                     "val_physics_compliance": val_phys,
-                    "val_r2": val_r2,
-                    "persist_r2": persist_r2,
-                    "delta_r2_vs_persist": delta_r2,
+                    "val_r2": vm["val_r2"],
+                    "val_r2_fc": vm["val_r2_fc"],
+                    "val_r2_ft": vm["val_r2_ft"],
+                    "persist_r2": vm["persist_r2"],
+                    "delta_r2_vs_persist": vm["delta_r2"],
                     "best_metric": selection_metric,
                     "select_from_epoch": select_from_epoch,
                     "tf_ratio": tf_ratio,
@@ -527,8 +573,6 @@ def train(*, skip_diagnose: bool = False) -> None:
     print(
         f"完成，best {selection_metric}={best_val_sel:.6f} @ epoch {history['best_epoch']} | "
         f"best_data={best_val_data:.6f}@ep{history.get('best_epoch_data', 0)} | "
-        f"best_data_all={history.get('best_val_data_loss_all', float('inf')):.6f}"
-        f"@ep{history.get('best_epoch_data_all', 0)} | "
         f"select_from_epoch={select_from_epoch}"
     )
     print(f"耗时 {time.time() - t0:.1f}s，模型：{output_dir / 'best.pt'}")
@@ -536,18 +580,14 @@ def train(*, skip_diagnose: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="双速率 Dual Transformer 训练")
+    parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 训练")
     parser.add_argument(
         "--training-mode",
         choices=["data_driven", "physics_guided", "both"],
         default="both",
-        help="默认 both：先 data_driven 再 physics_guided（新选模规则）",
+        help="默认 both：先 data_driven 再 physics_guided",
     )
-    parser.add_argument(
-        "--skip-diagnose",
-        action="store_true",
-        help="跳过开训诊断（不建议）",
-    )
+    parser.add_argument("--skip-diagnose", action="store_true", help="跳过开训诊断（不建议）")
     args = parser.parse_args()
     if sys.platform == "win32":
         try:
@@ -555,11 +595,7 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-    modes = (
-        ["data_driven", "physics_guided"]
-        if args.training_mode == "both"
-        else [args.training_mode]
-    )
+    modes = ["data_driven", "physics_guided"] if args.training_mode == "both" else [args.training_mode]
     try:
         for m in modes:
             config.set_training_mode(m)

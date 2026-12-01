@@ -112,8 +112,8 @@ def formula_9_C1():
     k = config.k_MPa_m05
     # 晶粒尺寸按 10 μm 的数值代入，不换算成 m。
     d = config.d_um
-    C1 = a + k / torch.sqrt(torch.tensor(d))
-    return C1.item()  # 返回 Python float
+    C1 = a + k / math.sqrt(d)
+    return float(C1)  # 返回 Python float
 
 # ============================================================================
 # 公式 10：C₂ 计算公式（应变率软化）
@@ -142,7 +142,7 @@ def formula_10_C2(epsilon_dot):
     # 数值保护：截断
     # P1 修复：epsilon_dot 保护，避免 ln(0)
     epsilon_dot_safe = torch.clamp(epsilon_dot, min=1e-4)
-    x = 1.0 - torch.log(epsilon_dot_safe) / torch.log(torch.tensor(D0))
+    x = 1.0 - torch.log(epsilon_dot_safe) / math.log(D0)
     x = torch.clamp(x, min=0.01, max=10.0)  # 保证括号内为正且有上界
     
     C2 = B * torch.pow(x, n1)
@@ -238,10 +238,10 @@ def formula_3_sigma_ath(T):
     G = torch.clamp(G, min=1.0, max=100.0)
     
     # 晶界强化项（Hall-Petch）
-    hall_petch = (alpha_g * G * torch.sqrt(torch.tensor(b))) / torch.sqrt(torch.tensor(d))
+    hall_petch = (alpha_g * G * math.sqrt(b)) / math.sqrt(d)
     
     # 位错强化项（Taylor）
-    taylor = alpha_rho * G * b * torch.sqrt(torch.tensor(rho))
+    taylor = alpha_rho * G * b * math.sqrt(rho)
     
     # 总热激活应力（GPa → MPa）
     sigma_ath = (hall_petch + taylor) * 1000.0
@@ -296,10 +296,8 @@ def formula_6_epsilon_ref():
     alpha_0 = config.alpha_0_rad
     phi = config.phi_rad
     
-    epsilon_ref = torch.cos(torch.tensor(alpha_0)) / (
-        2 * torch.sin(torch.tensor(phi)) * torch.cos(torch.tensor(phi - alpha_0))
-    )
-    return epsilon_ref.item()
+    epsilon_ref = math.cos(alpha_0) / (2.0 * math.sin(phi) * math.cos(phi - alpha_0))
+    return float(epsilon_ref)
 
 
 def window_temperature_k(feed_um, ap_um, f_mean_n):
@@ -357,41 +355,8 @@ def window_physics_refs(feed_um: float, ap_um: float, f_mean_n: float):
     return float(eps), temp
 
 # ============================================================================
-# 公式 1：切削力总公式（简化版）
+# 公式 1：切削力总公式
 # ============================================================================
-
-def formula_1_F(F_c, sigma_ah, sigma_ath, sigma_d):
-    """
-    公式 1：切削力总公式（简化版）
-    
-    F = [2·α_p·√(r_e² - (r_e - α_p)²)] / [√3·sin(φ)] × [(f_α·k_α + f_β·k_β)·σ^ah + σ^ath + σ^d]
-    
-    参数：
-      F_c: 指定计算 F_c
-      sigma_ah: 本构应力 (MPa) [tensor]
-      sigma_ath: 热激活应力 (MPa) [tensor]
-      sigma_d: 动态应力 (MPa) [tensor]
-    
-    返回：
-      F: 切削力 (N) [tensor]
-      
-    注意：
-      简化版：σ^ah 只计算一次（不区分 α/β相）
-      等效加权系数 = f_α·k_α + f_β·k_β
-      
-    几何参数：
-      α_p: 切削深度 (μm) - 从外部传入
-      r_e: 刀具刃口半径 (μm)
-      φ: 剪切角 (rad)
-    """
-    # 体积分数加权系数
-    weighted_coeff = config.f_alpha * config.k_alpha + config.f_beta * config.k_beta
-    
-    # 几何因子（需要 α_p，从外部传入）
-    # 这里返回括号内的应力项，几何因子在外部乘
-    stress_sum = weighted_coeff * sigma_ah + sigma_ath + sigma_d
-    
-    return stress_sum
 
 def formula_1_geo_factor(alpha_p_um):
     """
@@ -415,9 +380,9 @@ def formula_1_geo_factor(alpha_p_um):
 
 def formula_1_complete(alpha_p_um, sigma_ah, sigma_ath, sigma_d):
     """
-    公式 1：完整切削力计算（几何因子 + 应力项）
+    公式 1（论文 Eq. 15）：剪切面内部剪切力 F_i 计算（几何因子 × 应力项）
     
-    F = geo_factor × stress_sum
+    F_i = geo_factor × stress_sum
     stress_sum = (f_α·k_α + f_β·k_β)·σ^ah + σ^ath + σ^d
     
     参数：
@@ -427,7 +392,7 @@ def formula_1_complete(alpha_p_um, sigma_ah, sigma_ath, sigma_d):
       sigma_d: 动态应力 (MPa) [tensor]
     
     返回：
-      F: 切削力 (N) [tensor]
+      F_i: 剪切面内部剪切力 (N) [tensor]
     """
     # 体积分数加权系数
     weighted_coeff = config.f_alpha * config.k_alpha + config.f_beta * config.k_beta
@@ -443,32 +408,10 @@ def formula_1_complete(alpha_p_um, sigma_ah, sigma_ath, sigma_d):
     coeff = torch.tensor(float(geo_factor), device=stress_sum.device, dtype=stress_sum.dtype)
     return coeff * stress_sum
 
-# ============================================================================
-# 剪切角公式
-# ============================================================================
 
-def shear_angle_formula(alpha_p_um, alpha_t_um, alpha_0_rad):
-    """
-    剪切角公式
-
-    φ = arctan[(α_p/α_t)·cos(α₀) / (1 - (α_p/α_t)·sin(α₀))]
-
-    参数：
-      alpha_p_um: 切削深度 (μm)
-      alpha_t_um: 切屑厚度 (μm)
-      alpha_0_rad: 刀具前角 (rad)
-
-    返回：
-      phi: 剪切角 (rad)
-
-    简化情况：
-      α₀ = 0°, α_t = α_p → φ = arctan(1) = 45° = π/4
-    """
-    ratio = alpha_p_um / alpha_t_um
-    phi = torch.atan(ratio * torch.cos(torch.tensor(alpha_0_rad)) / (
-        1 - ratio * torch.sin(torch.tensor(alpha_0_rad))
-    ))
-    return phi.item()
+def resultant_force(fc: torch.Tensor, ft: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    """正交切削分力 (Fc, Ft) 的合成力幅值 √(Fc² + Ft²)，用于与 Eq.(15) 剪切面内力 F_i 对齐。"""
+    return torch.sqrt(fc * fc + ft * ft + eps)
 
 # ============================================================================
 # 测试函数

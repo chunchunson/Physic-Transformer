@@ -75,8 +75,6 @@ TOTAL_LEN_FC: int = CONTEXT_LEN_FC + PRED_LEN_FC
 TRAIN_SLIDE_STEP_FC: int = 500  # 与预测长度相同，训练目标不重叠
 INFER_STRIDE_FC: int = 500  # 验证和测试同样不重叠
 
-USE_FORCE_CHANNEL: str = "Fx"  # 训练仍读 Ft，本次不改模型
-USE_VIB_CHANNEL: str = "vib_x"  # 训练仍读 Vc，与 Ft 不是同一物理方向
 # 测量列从 1 起数，时间列不算。
 # 力第 1 列 Ft=Fx，第 3 列 Fc=Fz；振动第 1 列 Vc=vib_x，第 3 列 Vt=vib_z。
 # 两路是 Fc+Vc、Ft+Vt。
@@ -90,7 +88,7 @@ VIB_RATIO_MODEL: int = 2
 # 物理损失固定权重，从第 1 轮起不变。data_driven 不受影响。
 # 上次原始 L_physics≈1.24、L_data≈2e-4～3e-4。λ=0.15 会把物理项放大到数据项的几千倍。
 # 2e-4 使加权物理项和数据项同量级；应变、温度原始损失已经很小，λ=0.01 只作轻约束。
-LAMBDA_PHYSICS: float = 0.08
+LAMBDA_PHYSICS: float = 0.002
 LAMBDA_STRAIN: float = 0.001
 LAMBDA_TEMP: float = 0.0001
 PHYSICS_FIXED_WEIGHTS: bool = True

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-diagnose_transformer_dual.py — Dual 模型逻辑 + 训练健康诊断
+diagnose_transformer_dual.py — 双速率 c/t 双通道模型逻辑 + 训练健康诊断
 
-开训前检查数据划分 / 窗口对齐 / 因果解码 / 振动是否真正进 Encoder；
-训练中拦截 NaN、梯度爆炸、物理权重错绑、预测塌缩。
+开训前检查数据划分 / 窗口对齐 / 连续位置编码时间轴 / 无未来力泄露 / c、t 两路振动是否均进入 Encoder 并收到梯度；
+训练中拦截 NaN、梯度爆炸、物理权重错绑、任一力通道塌缩。
 致命项抛 DiagnosisAbort；警告只记录。
 """
 
@@ -18,10 +18,8 @@ import numpy as np
 import torch
 
 import config
-
 from data_loader_dual import load_dual_split
-from data_utils import experiment_stem, strip_abnormal_mark
-from model_transformer_dual import _causal_mask
+from data_utils import experiment_stem
 
 _REPO_ROOT = Path(__file__).parent
 
@@ -45,9 +43,7 @@ def _check(name: str, ok: bool, message: str, *, warn: bool = False) -> Check:
 
 
 def _to_device(batch: dict) -> dict:
-    return {
-        k: v.to(config.device) if torch.is_tensor(v) else v for k, v in batch.items()
-    }
+    return {k: v.to(config.device) if torch.is_tensor(v) else v for k, v in batch.items()}
 
 
 def _tensor_finite(x: torch.Tensor) -> bool:
@@ -70,8 +66,10 @@ def check_split() -> List[Check]:
         )
 
     groups = {k: {experiment_stem(n) for n in sets[k]} for k in sets}
-    g_overlap = (groups["train"] & groups["val"]) | (groups["train"] & groups["test"]) | (
-        groups["val"] & groups["test"]
+    g_overlap = (
+        (groups["train"] & groups["val"])
+        | (groups["train"] & groups["test"])
+        | (groups["val"] & groups["test"])
     )
     out.append(
         _check(
@@ -84,16 +82,12 @@ def check_split() -> List[Check]:
 
 
 def check_batch_shapes(batch: dict) -> List[Check]:
-    cl, pl, r = (
-        config.CONTEXT_LEN_FC,
-        config.PRED_LEN_FC,
-        config.VIB_RATIO_MODEL,
-    )
+    cl, pl, r = config.CONTEXT_LEN_FC, config.PRED_LEN_FC, config.VIB_RATIO_MODEL
     out: List[Check] = []
     shapes = {
-        "F_c_ctx": (cl,),
-        "F_c_tgt": (pl,),
-        "vib_x_ctx": (cl * r,),
+        "force_ctx": (cl, 2),
+        "force_tgt": (pl, 2),
+        "vib_ctx": (cl * r, 2),
         "v_f": (1,),
         "n_rpm_norm": (1,),
         "alpha_p": (1,),
@@ -114,21 +108,20 @@ def check_batch_shapes(batch: dict) -> List[Check]:
     out.append(
         _check(
             "vib_not_in_decoder_keys",
-            "vib_x_tgt" not in batch,
-            "振动仅上下文（无 vib_x_tgt）",
+            "vib_tgt" not in batch,
+            "振动仅上下文（无 vib_tgt）",
         )
     )
-    finite_ok = True
-    bad_keys: List[str] = []
-    for k, v in batch.items():
-        if torch.is_tensor(v) and v.is_floating_point() and not _tensor_finite(v):
-            finite_ok = False
-            bad_keys.append(k)
+    bad_keys = [
+        k
+        for k, v in batch.items()
+        if torch.is_tensor(v) and v.is_floating_point() and not _tensor_finite(v)
+    ]
     out.append(
         _check(
             "batch_finite",
-            finite_ok,
-            "batch 无 NaN/Inf" if finite_ok else f"非有限: {bad_keys}",
+            not bad_keys,
+            "batch 无 NaN/Inf" if not bad_keys else f"非有限: {bad_keys}",
         )
     )
     return out
@@ -143,16 +136,11 @@ def check_lambda_schedule() -> List[Check]:
     phys_on = float(lam_on["lambda_physics"])
     if mode == "data_driven":
         all_zero = all(
-            float(lam0[k]) == 0.0
-            for k in ("lambda_physics", "lambda_strain", "lambda_temp")
+            float(lam0[k]) == 0.0 for k in ("lambda_physics", "lambda_strain", "lambda_temp")
         )
         return [
             _check("lambda_data_driven_zero", all_zero, "data_driven 物理 λ 全程为 0"),
-            _check(
-                "select_from_epoch",
-                True,
-                "data_driven 从 epoch 1 起可用 val L_data 选模",
-            ),
+            _check("select_from_epoch", True, "data_driven 从 epoch 1 起可用 val L_data 选模"),
         ]
     fixed = bool(config.HYPERPARAMS.get("physics_fixed_weights", False))
     if fixed:
@@ -170,39 +158,39 @@ def check_lambda_schedule() -> List[Check]:
             ),
         ]
     return [
-        _check(
-            "lambda_before_curriculum",
-            phys0 == 0.0,
-            f"ep1 物理 λ={phys0}（应=0）",
-        ),
-        _check(
-            "lambda_at_curriculum_start",
-            phys_on > 0.0,
-            f"ep{start + 1} λ={phys_on}（应>0）",
-        ),
-        _check(
-            "select_from_matches_curriculum",
-            True,
-            f"physics_guided 仅 epoch>={start} 可竞争 best.pt",
-        ),
+        _check("lambda_before_curriculum", phys0 == 0.0, f"ep1 物理 λ={phys0}（应=0）"),
+        _check("lambda_at_curriculum_start", phys_on > 0.0, f"ep{start + 1} λ={phys_on}（应>0）"),
+        _check("select_from_matches_curriculum", True, f"physics_guided 仅 epoch>={start} 可竞争 best.pt"),
     ]
 
 
-def check_causal_mask() -> List[Check]:
-    sz = 8
-    m = _causal_mask(sz, torch.device("cpu"))
-    diag_ok = bool(torch.all(m.diag() == 0).item())
-    lower = torch.tril(torch.ones(sz, sz, dtype=torch.bool), diagonal=-1)
-    upper = torch.triu(torch.ones(sz, sz, dtype=torch.bool), diagonal=1)
-    lower_ok = bool(torch.all(m[lower] == 0).item())
-    upper_ok = bool(torch.isneginf(m[upper]).all().item())
-    return [
+def check_pe_timeline(model) -> List[Check]:
+    cl = config.CONTEXT_LEN_FC
+    required_len = cl + config.PRED_LEN_FC
+    pe = model.pos_enc.pe
+    covers_timeline = pe.size(1) >= required_len
+    out = [
+        _check("no_branch_pe", not hasattr(model, "pos_enc_branch"), "分支应无额外位置编码"),
+        _check("pe_coverage", covers_timeline, f"位置编码长度={pe.size(1)}，需要 {required_len}"),
+        _check("pe_finite", _tensor_finite(pe), "位置编码应全部有限"),
         _check(
-            "decoder_causal_mask",
-            diag_ok and lower_ok and upper_ok,
-            "下三角可看、上三角 -inf、对角 0",
+            "pe_distinct_starts",
+            covers_timeline and not torch.equal(pe[:, cl, :], pe[:, 0, :]),
+            f"解码起点 {cl} 的位置编码应与编码起点 0 不同",
+        ),
+    ]
+    expected_shape = (1, config.VIB_RATIO_MODEL, model.src_embed_c.out_features)
+    for name in ("cross_fusion_c", "cross_fusion_t"):
+        pos = getattr(getattr(model, name), "substep_pos", None)
+        out.append(
+            _check(
+                f"{name}_substep_pos",
+                isinstance(pos, torch.nn.Parameter) and pos.requires_grad
+                and tuple(pos.shape) == expected_shape and _tensor_finite(pos),
+                f"{name}.substep_pos 应为形状 {expected_shape} 的有限可训练参数",
+            )
         )
-    ]
+    return out
 
 
 @torch.no_grad()
@@ -211,31 +199,36 @@ def check_model_logic(model, batch: dict) -> List[Check]:
     out: List[Check] = []
     b0 = _to_device(batch)
 
-    fc, eps, T, edot = model(b0, tf_ratio=1.0)
-    shape_ok = fc.shape == b0["F_c_tgt"].shape and edot.shape[0] == fc.shape[0]
-    out.append(_check("forward_shape", shape_ok, f"pred={tuple(fc.shape)} edot={tuple(edot.shape)}"))
-    edot_lo = float(config.EPS_DOT_MIN)
-    edot_hi = float(config.EPS_DOT_MAX)
-    edot_ok = bool(((edot >= edot_lo) & (edot <= edot_hi)).all().item())
+    force_pred, eps, T, edot = model(b0, tf_ratio=1.0)
+    shape_ok = force_pred.shape == b0["force_tgt"].shape and edot.shape[0] == force_pred.shape[0]
+    out.append(
+        _check(
+            "forward_shape",
+            shape_ok,
+            f"pred={tuple(force_pred.shape)} edot={tuple(edot.shape)}",
+        )
+    )
     out.append(
         _check(
             "condition_channels",
             int(model.src_dim) == 6
-            and int(model.tgt_dim) == 4
+            and int(model.tgt_dim) == 5
+            and int(model.out_force_dim) == 2
             and "v_f" in b0
             and "n_rpm_norm" in b0,
-            f"src_dim={model.src_dim} tgt_dim={model.tgt_dim}"
-            "（力/应变/温度/切深/转速/进给；应变率由编码器给出）",
+            f"src_dim={model.src_dim} tgt_dim={model.tgt_dim} out_force_dim={model.out_force_dim}（c/t 双分支）",
         )
     )
+    edot_lo, edot_hi = float(config.EPS_DOT_MIN), float(config.EPS_DOT_MAX)
+    edot_ok = bool(((edot >= edot_lo) & (edot <= edot_hi)).all().item())
+    out.append(_check("strain_rate_range", edot_ok, f"ε̇ 在 [{edot_lo:g}, {edot_hi:g}] s^-1"))
     out.append(
         _check(
-            "strain_rate_range",
-            edot_ok,
-            f"ε̇ 在 [{edot_lo:g}, {edot_hi:g}] s^-1",
+            "pred_finite",
+            _tensor_finite(force_pred) and _tensor_finite(eps) and _tensor_finite(T),
+            "输出有限",
         )
     )
-    out.append(_check("pred_finite", _tensor_finite(fc) and _tensor_finite(eps) and _tensor_finite(T), "输出有限"))
     out.append(
         _check(
             "heads_unit_interval",
@@ -247,19 +240,19 @@ def check_model_logic(model, batch: dict) -> List[Check]:
     # 未来 500 点的真实力不进入编码器，也不进入解码器
     mem1 = model._encode_memory(b0)
     b_fut = {k: v.clone() if torch.is_tensor(v) else v for k, v in b0.items()}
-    b_fut["F_c_tgt"] = b_fut["F_c_tgt"] + 0.5
+    b_fut["force_tgt"] = b_fut["force_tgt"] + 0.5
     mem2 = model._encode_memory(b_fut)
     enc_diff = float((mem1 - mem2).abs().max().item())
     out.append(
         _check(
-            "encoder_ignores_F_c_tgt",
+            "encoder_ignores_force_tgt",
             enc_diff < 1e-4,
             f"改未来力后编码器最大差 {enc_diff:.3e}",
         )
     )
-    fc_fut, eps_fut, T_fut, _ = model(b_fut, tf_ratio=1.0)
+    fp_fut, eps_fut, T_fut, _ = model(b_fut, tf_ratio=1.0)
     pred_diff = max(
-        float((fc - fc_fut).abs().max().item()),
+        float((force_pred - fp_fut).abs().max().item()),
         float((eps - eps_fut).abs().max().item()),
         float((T - T_fut).abs().max().item()),
     )
@@ -271,32 +264,39 @@ def check_model_logic(model, batch: dict) -> List[Check]:
         )
     )
 
-    # 振动必须进入 Encoder
-    b_vib = {k: v.clone() if torch.is_tensor(v) else v for k, v in b0.items()}
-    b_vib["vib_x_ctx"] = b_vib["vib_x_ctx"] + 0.25
-    fc_vib, _, _, _ = model(b_vib, tf_ratio=1.0)
-    vib_used = bool((fc - fc_vib).abs().max().item() > 1e-6)
-    out.append(_check("vib_affects_prediction", vib_used, "扰动 vib_x_ctx 会改变力预测"))
+    # 分别扰动 c 路振动 Vc 与 t 路振动 Vt，确认两路均影响预测
+    for idx, name in ((0, "Vc"), (1, "Vt")):
+        b_vib = {k: v.clone() if torch.is_tensor(v) else v for k, v in b0.items()}
+        b_vib["vib_ctx"] = b_vib["vib_ctx"].clone()
+        b_vib["vib_ctx"][:, :, idx] = b_vib["vib_ctx"][:, :, idx] + 0.25
+        fp_vib, _, _, _ = model(b_vib, tf_ratio=1.0)
+        vib_used = bool((force_pred - fp_vib).abs().max().item() > 1e-6)
+        out.append(_check(f"vib_{name}_affects_prediction", vib_used, f"扰动 {name} 会改变力预测"))
 
     r = int(model.vib_ratio)
     out.append(
         _check(
             "cross_attn_ratio",
             r == config.VIB_RATIO_MODEL
-            and b0["vib_x_ctx"].size(1) == b0["F_c_ctx"].size(1) * r,
-            f"local cross-attn r={r}, vib_len={b0['vib_x_ctx'].size(1)}",
+            and b0["vib_ctx"].size(1) == b0["force_ctx"].size(1) * r,
+            f"local cross-attn r={r}, vib_len={b0['vib_ctx'].size(1)}",
         )
     )
 
-    persist = b0["F_c_ctx"][:, -1:].expand_as(b0["F_c_tgt"])
-    ss_tot = torch.sum((b0["F_c_tgt"] - b0["F_c_tgt"].mean()) ** 2)
-    ss_p = torch.sum((b0["F_c_tgt"] - persist) ** 2)
-    persist_r2 = float(1.0 - ss_p / ss_tot) if float(ss_tot) > 0 else float("nan")
+    persist = b0["force_ctx"][:, -1:, :].expand_as(b0["force_tgt"])
+    r2_chs = []
+    for ch in (0, 1):
+        yt = b0["force_tgt"][:, :, ch]
+        yp = persist[:, :, ch]
+        ss_tot = torch.sum((yt - yt.mean()) ** 2)
+        ss_p = torch.sum((yt - yp) ** 2)
+        r2_chs.append(float(1.0 - ss_p / ss_tot) if float(ss_tot) > 0 else float("nan"))
+    persist_r2 = float(np.nanmean(r2_chs)) if any(np.isfinite(v) for v in r2_chs) else float("nan")
     out.append(
         _check(
             "task_not_trivial_persist",
             not (np.isfinite(persist_r2) and persist_r2 > 0.95),
-            f"本 batch persistence R²={persist_r2:.4f}（>0.95 则短窗任务偏易）",
+            f"本 batch persistence R²={persist_r2:.4f} (Fc={r2_chs[0]:.4f}, Ft={r2_chs[1]:.4f})",
             warn=True,
         )
     )
@@ -310,38 +310,50 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
     model.eval()  # 关 dropout，避免随机把振动支路梯度打成 0
     b0 = _to_device(batch)
     model.zero_grad(set_to_none=True)
-    fc, eps_u, T_u, edot = model(b0, tf_ratio=1.0)
+    force_pred, eps_u, T_u, edot = model(b0, tf_ratio=1.0)
     dt = b0.get("dt")
     dt_val = float(dt.reshape(-1)[0].item()) if torch.is_tensor(dt) else None
     loss, ld = L_total(
-        F_c_pred=fc,
+        force_pred=force_pred,
         epsilon_pred=config.eps_phys_from_unit(eps_u),
         epsilon_pred_norm=eps_u,
         T_pred=T_u,
-        F_c_true=b0["F_c_tgt"],
+        force_true=b0["force_tgt"],
         alpha_p_um=b0["alpha_p_um"].squeeze(-1),
         loss_mask=None,
         dt=dt_val,
         use_variance_penalty=config.HYPERPARAMS.get("use_variance_penalty", False),
         epoch=1,
-        f_c_min=scaler.F_c_min,
-        f_c_max=scaler.F_c_max,
+        force_min=scaler.force_min,
+        force_max=scaler.force_max,
         epsilon_dot=edot,
         T_ref_K=b0["T_ref_K"].squeeze(-1),
     )
-    finite_loss = bool(torch.isfinite(loss).item())
-    if not finite_loss:
+    if not bool(torch.isfinite(loss).item()):
+        model.train(was_training)
         return [_check("backward_loss_finite", False, f"loss={loss.item()}")]
+
     loss.backward()
-    missing = []
-    must = ("src_embed.weight", "vib_embed.weight", "tgt_embed.weight", "head_fc.0.weight")
+    substep_names = ("cross_fusion_c.substep_pos", "cross_fusion_t.substep_pos")
+    must = (
+        "src_embed_c.weight",
+        "src_embed_t.weight",
+        "vib_embed_c.weight",
+        "vib_embed_t.weight",
+        *substep_names,
+        "tgt_embed.weight",
+        "head_force.0.weight",
+    )
     named = dict(model.named_parameters())
-    for n in must:
-        p = named.get(n)
-        if p is None or p.grad is None:
-            missing.append(n)
-    vib_grad = named["vib_embed.weight"].grad
-    vib_ok = vib_grad is not None and float(vib_grad.abs().sum().item()) > 0
+    missing = [n for n in must if named.get(n) is None or named[n].grad is None]
+    vc_g = named["vib_embed_c.weight"].grad
+    vt_g = named["vib_embed_t.weight"].grad
+    vc_ok = vc_g is not None and float(vc_g.abs().sum().item()) > 0
+    vt_ok = vt_g is not None and float(vt_g.abs().sum().item()) > 0
+    substep_ok = all(
+        name not in missing and named[name].grad.abs().sum().item() > 0
+        for name in substep_names
+    )
     gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
     gn_f = float(gn.item()) if torch.is_tensor(gn) else float(gn)
     model.zero_grad(set_to_none=True)
@@ -349,7 +361,9 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
     return [
         _check("backward_loss_finite", True, f"loss={float(loss.item()):.6f} total={ld.get('total')}"),
         _check("required_grads", not missing, "关键层有梯度" if not missing else f"缺梯度: {missing}"),
-        _check("vib_embed_gets_grad", vib_ok, "振动嵌入反传非零（振动支路连通）"),
+        _check("vib_c_embed_gets_grad", vc_ok, "c 路振动 Vc 嵌入反传非零"),
+        _check("vib_t_embed_gets_grad", vt_ok, "t 路振动 Vt 嵌入反传非零"),
+        _check("substep_pos_gets_grad", substep_ok, "c、t 两路振动子步位置嵌入均应收到非零梯度"),
         _check("grad_norm_finite", np.isfinite(gn_f), f"||g||={gn_f:.4g}"),
     ]
 
@@ -386,10 +400,9 @@ def run_preflight(model, train_loader, val_loader, scaler, save_dir: Optional[Pa
     checks: List[Check] = []
     checks.extend(check_split())
     checks.extend(check_lambda_schedule())
-    checks.extend(check_causal_mask())
+    checks.extend(check_pe_timeline(model))
 
-    n_train = len(train_loader.dataset)
-    n_val = len(val_loader.dataset)
+    n_train, n_val = len(train_loader.dataset), len(val_loader.dataset)
     checks.append(_check("nonempty_train_val", n_train > 0 and n_val > 0, f"train={n_train}, val={n_val}"))
 
     batch = next(iter(train_loader))
@@ -397,14 +410,13 @@ def run_preflight(model, train_loader, val_loader, scaler, save_dir: Optional[Pa
     checks.extend(check_model_logic(model, batch))
     checks.extend(check_backward(model, batch, scaler))
 
-    print_report(checks, f"Dual 开训诊断  mode={config.training_mode()}")
+    print_report(checks, f"Dual c/t 开训诊断  mode={config.training_mode()}")
     if save_dir is not None:
         save_report(checks, Path(save_dir) / "diagnosis_preflight.json")
 
     errors = [c for c in checks if c.level == "error"]
     if errors:
-        names = ", ".join(c.name for c in errors)
-        raise DiagnosisAbort(f"开训诊断失败（{len(errors)}）：{names}")
+        raise DiagnosisAbort(f"开训诊断失败（{len(errors)}）：" + ", ".join(c.name for c in errors))
     return checks
 
 
@@ -426,7 +438,7 @@ def check_epoch_health(
     val_r2: float,
     persist_r2: float,
     mean_grad_norm: float,
-    fc_pred_std: Optional[float] = None,
+    force_pred_std: Optional[float] = None,
 ) -> List[Check]:
     mode = config.training_mode()
     start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
@@ -437,30 +449,11 @@ def check_epoch_health(
 
     w_phys = float(train_ld.get("w_physics", 0.0))
     if mode == "data_driven":
-        out.append(
-            _check(
-                "epoch_phys_weight_zero",
-                abs(w_phys) < 1e-12,
-                f"data_driven w_physics={w_phys}（应为 0）",
-            )
-        )
+        out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"data_driven w_physics={w_phys}（应为 0）"))
     elif bool(config.HYPERPARAMS.get("physics_fixed_weights", False)) or epoch > start:
-        out.append(
-            _check(
-                "epoch_phys_after_start",
-                w_phys > 0.0,
-                f"ep{epoch} w_physics={w_phys}（应>0）",
-                warn=True,
-            )
-        )
+        out.append(_check("epoch_phys_after_start", w_phys > 0.0, f"ep{epoch} w_physics={w_phys}（应>0）", warn=True))
     else:
-        out.append(
-            _check(
-                "epoch_phys_before_start",
-                abs(w_phys) < 1e-12,
-                f"ep{epoch}<=start={start} w_physics={w_phys}（起点前应为 0）",
-            )
-        )
+        out.append(_check("epoch_phys_before_start", abs(w_phys) < 1e-12, f"ep{epoch}<=start={start} w_physics={w_phys}"))
 
     clip = float(config.HYPERPARAMS.get("grad_clip", 3.0))
     out.append(
@@ -471,12 +464,12 @@ def check_epoch_health(
             warn=True,
         )
     )
-    if fc_pred_std is not None:
+    if force_pred_std is not None:
         out.append(
             _check(
                 "epoch_pred_not_collapsed",
-                fc_pred_std > 1e-6,
-                f"val pred std={fc_pred_std:.4g}",
+                force_pred_std > 1e-6,
+                f"val min-channel pred std={force_pred_std:.4g}",
                 warn=True,
             )
         )
@@ -485,18 +478,15 @@ def check_epoch_health(
             _check(
                 "epoch_vs_persist",
                 False,
-                f"val R²={val_r2:.4f} 低于 persist {persist_r2:.4f}（短窗基线更强）",
+                f"val R²={val_r2:.4f} 低于 persist {persist_r2:.4f}",
                 warn=True,
             )
         )
     errors = [c for c in out if c.level == "error"]
     if errors:
-        raise DiagnosisAbort(
-            f"epoch {epoch} 诊断失败: " + ", ".join(c.name for c in errors)
-        )
-    warns = [c for c in out if c.level == "warn"]
-    if warns:
-        for c in warns:
+        raise DiagnosisAbort(f"epoch {epoch} 诊断失败: " + ", ".join(c.name for c in errors))
+    for c in out:
+        if c.level == "warn":
             print(f"  [DIAG WARN] {c.name}: {c.message}")
     return out
 
@@ -520,8 +510,7 @@ def main() -> None:
             pass
     train_loader, val_loader, _, scaler = create_dataloaders_dual()
     model = PINN_Transformer_Dual().to(config.device)
-    out = _REPO_ROOT / "results"
-    run_preflight(model, train_loader, val_loader, scaler, save_dir=out)
+    run_preflight(model, train_loader, val_loader, scaler, save_dir=_REPO_ROOT / "results")
     print("开训诊断通过。")
 
 
