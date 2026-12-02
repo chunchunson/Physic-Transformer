@@ -439,6 +439,12 @@ def check_epoch_health(
     persist_r2: float,
     mean_grad_norm: float,
     force_pred_std: Optional[float] = None,
+    win_std_ratio_fc: Optional[float] = None,
+    win_std_ratio_ft: Optional[float] = None,
+    win_ac_corr_fc: Optional[float] = None,
+    win_ac_corr_ft: Optional[float] = None,
+    warmup_epochs: int = 0,
+    collapse_streak: Optional[Dict[str, int]] = None,
 ) -> List[Check]:
     mode = config.training_mode()
     start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
@@ -473,6 +479,28 @@ def check_epoch_health(
                 warn=True,
             )
         )
+    for ch, ratio, corr in (
+        ("Fc", win_std_ratio_fc, win_ac_corr_fc),
+        ("Ft", win_std_ratio_ft, win_ac_corr_ft),
+    ):
+        if ratio is not None:
+            if not np.isfinite(ratio):
+                out.append(_check(f"epoch_win_ratio_{ch}_finite", False, f"{ch} 窗内 std 比值非有限: {ratio}", warn=True))
+            elif epoch > warmup_epochs:
+                streak = int((collapse_streak or {}).get(ch, 1 if ratio < 0.25 else 0))
+                corr_str = f", r_ac={corr:.3f}" if (corr is not None and np.isfinite(corr)) else ""
+                out.append(_check(
+                    f"epoch_win_ac_not_collapsed_{ch}",
+                    not (ratio < 0.25 and streak >= 3),
+                    f"{ch} 窗内 std_ratio={ratio:.3f} (连续<0.25: {streak}轮{corr_str})",
+                    warn=True,
+                ))
+                out.append(_check(
+                    f"epoch_win_ac_not_overshooting_{ch}",
+                    ratio <= 1.80,
+                    f"{ch} 窗内 std_ratio={ratio:.3f} (>1.80 残差过冲风险{corr_str})",
+                    warn=True,
+                ))
     if np.isfinite(val_r2) and np.isfinite(persist_r2) and persist_r2 > 0.9 and val_r2 + 0.02 < persist_r2:
         out.append(
             _check(

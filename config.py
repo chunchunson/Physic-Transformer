@@ -72,7 +72,7 @@ FORCE_FS_HZ: float = 10000.0
 CONTEXT_LEN_FC: int = 1500  # 0.15 s
 PRED_LEN_FC: int = 500  # 一次预测接下来的 0.05 s
 TOTAL_LEN_FC: int = CONTEXT_LEN_FC + PRED_LEN_FC
-TRAIN_SLIDE_STEP_FC: int = 500  # 与预测长度相同，训练目标不重叠
+TRAIN_SLIDE_STEP_FC: int = 101  # 训练步长约 0.0101 s，预测段重叠
 INFER_STRIDE_FC: int = 500  # 验证和测试同样不重叠
 
 # 测量列从 1 起数，时间列不算。
@@ -102,9 +102,11 @@ BEST_METRIC_PHYSICS: str = "data"
 EARLY_STOPPING_METRIC_PHYSICS: str = "data"
 DROPOUT: float = 0.15
 WEIGHT_DECAY: float = 1e-4
-EARLY_STOPPING_PATIENCE: int = 50
+EARLY_STOPPING_PATIENCE: int = 15
 EARLY_STOPPING_MIN_DELTA: float = 1e-6
 VARIANCE_PENALTY_WEIGHT: float = 0.15
+LOSS_WEIGHT_FC: float = 1.0
+LOSS_WEIGHT_FT: float = 3.0
 
 # ---------------------------------------------------------------------------
 # 训练循环读取的超参。窗口长度用上面的 CONTEXT_LEN_FC 等常量。
@@ -120,15 +122,21 @@ HYPERPARAMS = {
     "physics_fixed_weights": PHYSICS_FIXED_WEIGHTS,
     "physics_curriculum_start": PHYSICS_CURRICULUM_START,
     "batch_size": BATCH_SIZE_DUAL,
-    "lr": 0.0008,
-    "max_epochs": 500,
+    "lr": 2e-4,
+    "min_lr": 1e-5,
+    "warmup_epochs": 2,
+    "warmup_start_factor": 0.1,
+    "cosine_epochs": 40,
+    "max_epochs": 80,
     "grad_clip": 3.0,
     "dropout": 0.15,
     "weight_decay": 1e-4,
-    "early_stopping_patience": 50,
+    "early_stopping_patience": EARLY_STOPPING_PATIENCE,
     "early_stopping_min_delta": 1e-6,
-    "use_variance_penalty": True,
+    "use_variance_penalty": False,
     "variance_penalty_weight": 0.15,
+    "loss_weight_fc": LOSS_WEIGHT_FC,
+    "loss_weight_ft": LOSS_WEIGHT_FT,
 }
 
 F_C_MIN = 0.385845

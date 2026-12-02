@@ -83,7 +83,15 @@ class DualPredictor:
         return self._ckpt
 
     def _build_model(self) -> PINN_Transformer_Dual:
-        sd = self._read_ckpt()["model_state_dict"]
+        ckpt = self._read_ckpt()
+        dual_meta = ckpt.get("dual") if isinstance(ckpt.get("dual"), dict) else {}
+        decoder_mode = dual_meta.get("decoder_mode")
+        if decoder_mode != "residual_1rev_anchor":
+            raise ValueError(
+                f"checkpoint 缺少或不匹配 dual.decoder_mode='residual_1rev_anchor'（收到 {decoder_mode!r}），"
+                "疑似旧版非残差模型权重，请用当前残差锚点模型重新训练后再预测"
+            )
+        sd = ckpt["model_state_dict"]
         required = ("src_embed_c.weight", "src_embed_t.weight", "head_force.2.weight")
         missing = [k for k in required if k not in sd]
         if missing:
@@ -106,6 +114,7 @@ class DualPredictor:
             "val_loss_data": ckpt.get("val_loss_data", ckpt.get("val_loss")),
             "training_mode": ckpt.get("training_mode"),
             "select_from_epoch": ckpt.get("select_from_epoch"),
+            "decoder_mode": (ckpt.get("dual") or {}).get("decoder_mode"),
         }
         if "scaler" in ckpt:
             self.scaler = FeatureScaler.from_dict(ckpt["scaler"])
@@ -164,7 +173,9 @@ class DualPredictor:
         tgt_force = seg_force[self.cl :]
         fc_mean = float(np.mean(force[start : start + self.cl, 0]))
         feed_um = v_f_mm_min * 1000.0 / max(n_rpm, 1e-6)
-        eps_u, temp_u, _ = context_physics_norm(feed_um, alpha_p_um, fc_mean)
+        eps_u, temp_u, temp_k = context_physics_norm(feed_um, alpha_p_um, fc_mean)
+        if not (np.isfinite(fc_mean) and np.isfinite(feed_um) and np.isfinite(alpha_p_um)):
+            temp_k = float("nan")
 
         return {
             "force_ctx": torch.from_numpy(ctx_force).unsqueeze(0).to(self.device),
@@ -172,6 +183,7 @@ class DualPredictor:
             "vib_ctx": torch.from_numpy(vib_model).unsqueeze(0).to(self.device),
             "eps_ctx": torch.full((1, self.cl), eps_u, device=self.device),
             "T_ctx": torch.full((1, self.cl), temp_u, device=self.device),
+            "T_ref_K": torch.tensor([[temp_k]], dtype=torch.float32, device=self.device),
             "alpha_p": torch.tensor([[alpha_p_norm]], dtype=torch.float32, device=self.device),
             "alpha_p_um": torch.tensor([[alpha_p_um]], dtype=torch.float32, device=self.device),
             "n_rpm": torch.tensor([[n_rpm]], dtype=torch.float32, device=self.device),
@@ -225,6 +237,8 @@ class DualPredictor:
         accum_eps = np.zeros(n_fc, dtype=np.float64)
         accum_T = np.zeros(n_fc, dtype=np.float64)
         accum_edot = np.zeros(n_fc, dtype=np.float64)
+        accum_T_ref = np.zeros(n_fc, dtype=np.float64)
+        accum_T_ref_weight = np.zeros(n_fc, dtype=np.float64)
         starts_used: list[int] = []
 
         for start in range(0, max_start + 1, self.stride):
@@ -238,11 +252,15 @@ class DualPredictor:
             )
             force_p, eps_p, T_p, edot_p = self.model.predict_block(batch, mode=mode)
             sl = slice(start + self.cl, start + total)
-            accum_pred[sl] = force_p.squeeze(0).cpu().numpy()
-            accum_eps[sl] = eps_p.squeeze(0).cpu().numpy()
-            accum_T[sl] = T_p.squeeze(0).cpu().numpy()
-            accum_edot[sl] = float(edot_p.reshape(-1)[0].cpu())
-            accum_weight[sl] = 1.0
+            accum_pred[sl] += force_p.squeeze(0).cpu().numpy()
+            accum_eps[sl] += eps_p.squeeze(0).cpu().numpy()
+            accum_T[sl] += T_p.squeeze(0).cpu().numpy()
+            accum_edot[sl] += float(edot_p.reshape(-1)[0].cpu())
+            accum_weight[sl] += 1.0
+            t_ref_val = float(batch["T_ref_K"].reshape(-1)[0].cpu())
+            if np.isfinite(t_ref_val):
+                accum_T_ref[sl] += t_ref_val
+                accum_T_ref_weight[sl] += 1.0
             starts_used.append(start)
 
         n_blocks = len(starts_used)
@@ -259,6 +277,9 @@ class DualPredictor:
         out_eps_n[valid] = accum_eps[valid] / accum_weight[valid]
         out_T_n[valid] = accum_T[valid] / accum_weight[valid]
         out_edot[valid] = accum_edot[valid] / accum_weight[valid]
+        out_T_ref = np.full(n_fc, np.nan, dtype=np.float64)
+        t_ref_valid = valid & (accum_T_ref_weight > 0)
+        out_T_ref[t_ref_valid] = accum_T_ref[t_ref_valid] / accum_T_ref_weight[t_ref_valid]
 
         out_force = scaler.denormalize_force(out_force_norm)
         out_Fc, out_Ft = out_force[:, 0], out_force[:, 1]
@@ -296,6 +317,7 @@ class DualPredictor:
             Ft_persist=persist_Ft,
             eps_pred=out_eps,
             T_pred=out_T,
+            T_ref_K=out_T_ref,
             epsilon_dot=out_edot,
             time=t_fc,
             eval_mask=valid,

@@ -61,6 +61,27 @@ def _extract_eps_dot(data: Dict[str, Any], mask: np.ndarray, eps: np.ndarray, t:
     return np.array([]), np.array([])
 
 
+def _extract_t_ref(
+    data: Dict[str, Any], mask: np.ndarray, expected_len: Optional[int] = None
+) -> Tuple[np.ndarray, Optional[float], Optional[float], str]:
+    full_len = expected_len if expected_len is not None else (
+        int(np.asarray(data["T_pred"]).reshape(-1).size) if "T_pred" in data else int(mask.size)
+    )
+    if "T_ref_K" in data:
+        raw = np.asarray(data["T_ref_K"], dtype=np.float64).reshape(-1)
+        if raw.size != full_len:
+            raise ValueError(f"T_ref_K 长度 {raw.size} 与 T_pred 长度 {full_len} 不一致")
+        arr = raw[mask] if mask.size == full_len else raw
+        finite = arr[np.isfinite(arr)]
+        mean_k = float(np.mean(finite)) if finite.size else None
+        std_k = float(np.std(finite)) if finite.size else None
+        return arr, mean_k, std_k, "window_dynamic"
+
+    const = float(getattr(config, "T_REF_K", 700.0))
+    n_out = int(np.sum(mask)) if mask.size == full_len else full_len
+    return np.full(n_out, const, dtype=np.float64), const, 0.0, "config_fallback"
+
+
 def _compute_physics_compliance(data: Dict[str, Any]) -> Dict[str, Any]:
     if "eps_pred" not in data or "T_pred" not in data:
         return {}
@@ -70,7 +91,12 @@ def _compute_physics_compliance(data: Dict[str, Any]) -> Dict[str, Any]:
     if eps.size == 0:
         return {}
     eps_ref = float(formula_6_epsilon_ref())
-    T_ref = float(getattr(config, "T_REF_K", 700.0))
+    t_ref_arr, t_ref_mean, t_ref_std, t_ref_source = _extract_t_ref(
+        data, mask, expected_len=int(np.asarray(data["T_pred"]).reshape(-1).size)
+    )
+    pair_valid = np.isfinite(T) & np.isfinite(t_ref_arr)
+    t_ref_valid_pct = float(np.mean(pair_valid) * 100.0) if T.size else 0.0
+    t_err_mean = float(np.mean(np.abs(T[pair_valid] - t_ref_arr[pair_valid]))) if np.any(pair_valid) else None
     eps_lo, eps_hi = float(config.EPS_MIN), float(config.EPS_MAX)
     t = np.asarray(data.get("time", np.arange(len(mask))), dtype=np.float64).reshape(-1)[mask]
     _, eps_dot = _extract_eps_dot(data, mask, eps, t)
@@ -82,12 +108,15 @@ def _compute_physics_compliance(data: Dict[str, Any]) -> Dict[str, Any]:
         "eps_in_valid_range_pct": float(np.mean((eps >= eps_lo) & (eps <= eps_hi)) * 100.0),
         "T_mean_K": float(np.mean(T)),
         "T_std_K": float(np.std(T)),
-        "T_err_vs_ref_mean_K": float(np.mean(np.abs(T - T_ref))),
+        "T_err_vs_ref_mean_K": t_err_mean,
         "T_in_valid_range_pct": float(np.mean((T >= config.T_MIN) & (T <= config.T_MAX)) * 100.0),
         "eps_dot_mean_abs": float(np.mean(np.abs(finite_edot))) if finite_edot.size else None,
         "eps_dot_max_abs": float(np.max(np.abs(finite_edot))) if finite_edot.size else None,
         "eps_ref": eps_ref,
-        "T_ref_K": T_ref,
+        "T_ref_K": t_ref_mean,
+        "T_ref_K_std": t_ref_std,
+        "T_ref_source": t_ref_source,
+        "T_ref_valid_pct": t_ref_valid_pct,
     }
 
 
@@ -289,7 +318,6 @@ def plot_fig3_physical_single(pred: Dict[str, Any], save_path: Path, *, mode: st
     if not pred:
         return
     eps_ref = float(formula_6_epsilon_ref())
-    T_ref = float(getattr(config, "T_REF_K", 700.0))
     eps_lo, eps_hi = float(config.EPS_MIN), float(config.EPS_MAX)
     T_lo, T_hi = float(config.T_MIN), float(config.T_MAX)
 
@@ -315,7 +343,22 @@ def plot_fig3_physical_single(pred: Dict[str, Any], save_path: Path, *, mode: st
     axes[0].legend(loc="upper right", fontsize=8)
     axes[0].grid(True, alpha=0.3)
 
-    axes[1].axhline(T_ref, color="red", linestyle="--", linewidth=1.2, label=f"T_ref={T_ref:.0f} K")
+    t_ref_raw = pred.get("T_ref_K")
+    t_ref_source = pred.get("T_ref_source", "config_fallback")
+    if t_ref_raw is not None and t_ref_source == "window_dynamic":
+        t_ref_arr = np.asarray(t_ref_raw, dtype=np.float64).reshape(-1)
+        if len(t_ref_arr) == len(t):
+            finite = t_ref_arr[np.isfinite(t_ref_arr)]
+            lbl = f"T_ref (mean={float(np.mean(finite)):.0f} K)" if finite.size else "T_ref (dynamic)"
+            axes[1].plot(t[:n_show], t_ref_arr[:n_show], color="red", linestyle="--", linewidth=1.2, label=lbl)
+        else:
+            t_ref_const = float(getattr(config, "T_REF_K", 700.0))
+            axes[1].axhline(t_ref_const, color="red", linestyle="--", linewidth=1.2, label=f"T_ref={t_ref_const:.0f} K")
+    else:
+        t_ref_const = pred.get("T_ref_mean_K")
+        if t_ref_const is None or not np.isfinite(t_ref_const):
+            t_ref_const = float(getattr(config, "T_REF_K", 700.0))
+        axes[1].axhline(float(t_ref_const), color="red", linestyle="--", linewidth=1.2, label=f"T_ref={float(t_ref_const):.0f} K")
     axes[1].axhspan(T_lo, T_hi, alpha=0.08, color="green")
     axes[1].set_ylabel("T (K)")
     axes[1].legend(loc="upper right", fontsize=8)
@@ -501,12 +544,18 @@ def run_evaluation() -> Dict[str, Any]:
                 eps_v = np.asarray(data["eps_pred"], dtype=np.float64).reshape(-1)[mask]
                 T_v = np.asarray(data["T_pred"], dtype=np.float64).reshape(-1)[mask]
                 t_dot, edot_v = _extract_eps_dot(data, mask, eps_v, t_valid)
+                t_ref_v, t_ref_mean, _, t_ref_source = _extract_t_ref(
+                    data, mask, expected_len=int(np.asarray(data["T_pred"]).reshape(-1).size)
+                )
                 phys_tf.append(
                     {
                         "file_name": fn,
                         "time": t_valid,
                         "eps_pred": eps_v,
                         "T_pred": T_v,
+                        "T_ref_K": t_ref_v,
+                        "T_ref_mean_K": t_ref_mean,
+                        "T_ref_source": t_ref_source,
                         "t_dot": t_dot,
                         "eps_dot": edot_v,
                     }

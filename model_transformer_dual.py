@@ -163,6 +163,10 @@ class PINN_Transformer_Dual(nn.Module):
             elif "bias" in name:
                 nn.init.zeros_(p)
 
+        nn.init.normal_(self.head_force[-1].weight, mean=0.0, std=5e-3)
+        if self.head_force[-1].bias is not None:
+            nn.init.zeros_(self.head_force[-1].bias)
+
     @staticmethod
     def _expand_scalar(x: torch.Tensor, seq_len: int) -> torch.Tensor:
         if x.dim() == 1:
@@ -235,6 +239,33 @@ class PINN_Transformer_Dual(nn.Module):
         log_max = math.log(float(config.EPS_DOT_MAX))
         return torch.exp(log_min + unit * (log_max - log_min))
 
+    def _compute_anchor(self, batch: dict) -> torch.Tensor:
+        force_ctx = batch["force_ctx"]
+        cl = force_ctx.size(1)
+        fallback_win = min(self.pred_len, cl)
+        n_rpm = batch.get("n_rpm")
+        fs_fc = batch.get("fs_fc")
+        if n_rpm is None:
+            return force_ctx[:, -fallback_win:, :].mean(dim=1, keepdim=True)
+        if fs_fc is None:
+            fs_fc = float(config.FORCE_FS_HZ)
+
+        batch_size = force_ctx.size(0)
+        n_rpm = torch.as_tensor(n_rpm, device=force_ctx.device, dtype=force_ctx.dtype)
+        fs_fc = torch.as_tensor(fs_fc, device=force_ctx.device, dtype=force_ctx.dtype)
+        n_rpm = n_rpm.reshape(-1).expand(batch_size)
+        fs_fc = fs_fc.reshape(-1).expand(batch_size)
+        valid = torch.isfinite(n_rpm) & (n_rpm > 0) & torch.isfinite(fs_fc) & (fs_fc > 0)
+        calc_dtype = torch.promote_types(force_ctx.dtype, torch.float32)
+        rev_pts = (60.0 * fs_fc.to(calc_dtype) / n_rpm.to(calc_dtype)).round()
+        rev_pts = torch.where(valid, rev_pts, fallback_win).clamp(1, cl).long()
+
+        positions = torch.arange(cl, device=force_ctx.device)
+        trailing = positions >= (cl - rev_pts[:, None])
+        trailing_force = force_ctx.masked_fill(~trailing.unsqueeze(-1), 0)
+        return (trailing_force.sum(dim=1, keepdim=True, dtype=calc_dtype)
+                / rev_pts[:, None, None]).to(force_ctx.dtype)
+
     def forward(
         self,
         batch: dict,
@@ -246,7 +277,9 @@ class PINN_Transformer_Dual(nn.Module):
         # 只用上下文最后一个时刻的 [Fc, Ft]，复制到整个预测段，不读取未来真实力
         last = batch["force_ctx"][:, -1:, :]          # [B, 1, 2]
         dec_in = last.expand(-1, self.pred_len, -1)   # [B, pred_len, 2]
-        force_pred, eps_pred, T_pred = self._decode_from_memory(memory, dec_in, batch)
+        anchor = self._compute_anchor(batch)
+        force_delta, eps_pred, T_pred = self._decode_from_memory(memory, dec_in, batch)
+        force_pred = anchor + force_delta
         return force_pred, eps_pred, T_pred, epsilon_dot
 
     @torch.no_grad()

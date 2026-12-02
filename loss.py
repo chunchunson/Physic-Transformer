@@ -42,6 +42,21 @@ def _masked_mean(err: torch.Tensor, loss_mask: torch.Tensor | None) -> torch.Ten
     return err.mean()
 
 
+def _valid_windows(loss_mask):
+    if loss_mask is None:
+        return None
+    valid = loss_mask.any(dim=1)
+    return valid if valid.any() else None
+
+
+def _window_mean(values, loss_mask):
+    if loss_mask is None:
+        return values.mean(dim=1)
+    if values.dim() == 3:
+        loss_mask = loss_mask.unsqueeze(-1)
+    return (values * loss_mask).sum(dim=1) / loss_mask.sum(dim=1)
+
+
 def _resolve_force_bounds(force_min, force_max) -> tuple[float, float, float, float]:
     lo_fc = float(force_min["Fc"]) if isinstance(force_min, dict) else float(config.F_C_MIN)
     hi_fc = float(force_max["Fc"]) if isinstance(force_max, dict) else float(config.F_C_MAX)
@@ -61,11 +76,28 @@ def L_data(force_pred, force_true, loss_mask=None, add_variance_penalty=False):
     force_pred / force_true: [B, W, 2] 或 [B, 2]（第 0 维 Fc，第 1 维 Ft）
     """
     error = (force_pred - force_true) ** 2
-    loss = _masked_mean(error, loss_mask)
+    if force_pred.dim() >= 2 and force_pred.shape[-1] == 2:
+        mse_fc = _masked_mean(error[..., 0], loss_mask)
+        mse_ft = _masked_mean(error[..., 1], loss_mask)
+        w_fc = float(config.HYPERPARAMS.get("loss_weight_fc", 1.0))
+        w_ft = float(config.HYPERPARAMS.get("loss_weight_ft", 1.0))
+        loss = (w_fc * mse_fc + w_ft * mse_ft) / max(w_fc + w_ft, 1e-12)
+    else:
+        loss = _masked_mean(error, loss_mask)
 
     if add_variance_penalty:
         vp_w = float(config.HYPERPARAMS.get("variance_penalty_weight", 0.1))
-        if force_pred.dim() >= 2 and force_pred.shape[-1] == 2:
+        if force_pred.dim() == 3:
+            valid = _valid_windows(loss_mask)
+            mask = loss_mask[valid] if valid is not None else None
+            pred = force_pred[valid] if valid is not None else force_pred
+            true = force_true[valid] if valid is not None else force_true
+            pred_mean = _window_mean(pred, mask).unsqueeze(1)
+            true_mean = _window_mean(true, mask).unsqueeze(1)
+            std_pred = torch.sqrt(_window_mean((pred - pred_mean) ** 2, mask) + 1e-8)
+            std_true = torch.sqrt(_window_mean((true - true_mean) ** 2, mask) + 1e-8)
+            var_penalty = ((std_pred - std_true) ** 2).mean()
+        elif force_pred.dim() >= 2 and force_pred.shape[-1] == 2:
             vp_fc = (torch.var(force_pred[..., 0], unbiased=False) - torch.var(force_true[..., 0], unbiased=False)) ** 2
             vp_ft = (torch.var(force_pred[..., 1], unbiased=False) - torch.var(force_true[..., 1], unbiased=False)) ** 2
             var_penalty = 0.5 * (vp_fc + vp_ft)
@@ -107,14 +139,28 @@ def L_physics(
     # 反归一化温度：[0, 1] → [T_MIN, T_MAX] K
     T_raw = T * (config.T_MAX - config.T_MIN) + config.T_MIN
 
-    sigma_ah = formulas.formula_2_sigma_ah(epsilon, epsilon_dot, T_raw)
-    sigma_ath = formulas.formula_3_sigma_ath(T_raw)
-    sigma_d = formulas.formula_4_sigma_d(epsilon_dot)
-
     batch_size = force_pred.shape[0]
     alpha_p_b = _normalize_alpha_p_batch(
         alpha_p_um, batch_size, force_pred.device, force_pred.dtype
     )
+    if force_pred.dim() == 3 and epsilon.dim() == T.dim() == epsilon_dot.dim() == 2:
+        valid = _valid_windows(loss_mask)
+        mask = loss_mask[valid] if valid is not None else None
+        if valid is not None:
+            force_pred = force_pred[valid]
+            epsilon = epsilon[valid]
+            T_raw = T_raw[valid]
+            epsilon_dot = epsilon_dot[valid]
+            alpha_p_b = alpha_p_b[valid]
+        force_pred = _window_mean(force_pred, mask)
+        epsilon = _window_mean(epsilon, mask)
+        T_raw = _window_mean(T_raw, mask)
+        epsilon_dot = _window_mean(epsilon_dot, mask)
+        loss_mask = None
+
+    sigma_ah = formulas.formula_2_sigma_ah(epsilon, epsilon_dot, T_raw)
+    sigma_ath = formulas.formula_3_sigma_ath(T_raw)
+    sigma_d = formulas.formula_4_sigma_d(epsilon_dot)
     F_i = formulas.formula_1_complete(alpha_p_b, sigma_ah, sigma_ath, sigma_d)
 
     lo_fc, hi_fc, lo_ft, hi_ft = _resolve_force_bounds(force_min, force_max)

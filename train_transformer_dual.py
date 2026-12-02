@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import random
 import shutil
 import sys
@@ -147,13 +148,14 @@ def _nanmean_safe(vals) -> float:
 
 
 @torch.no_grad()
-def validate(model, val_loader, epoch: int, scaler: FeatureScaler) -> Tuple[float, Dict, Dict[str, float]]:
+def validate(model, val_loader, epoch: int, scaler: FeatureScaler) -> Tuple[float, Dict, Dict[str, float | None]]:
     model.eval()
     losses = []
     loss_dicts = []
     y_true_all: list[np.ndarray] = []
     y_pred_all: list[np.ndarray] = []
     per_file: dict[str, dict[str, list[np.ndarray]]] = {}
+    window_stats: list[np.ndarray] = []
 
     for batch in val_loader:
         batch = {k: v.to(config.device) if hasattr(v, "to") else v for k, v in batch.items()}
@@ -177,6 +179,23 @@ def validate(model, val_loader, epoch: int, scaler: FeatureScaler) -> Tuple[floa
             "pn": _as_numpy(scaler.denormalize_force(force_pred)),
             "pern": np.repeat(last_n, pl, axis=1),
         }
+        tn, pn = batch_arrays["tn"], batch_arrays["pn"]
+        with np.errstate(invalid="ignore", over="ignore"):
+            s_pred = np.std(pn, axis=1)
+            s_true = np.std(tn, axis=1)
+        valid = (
+            np.isfinite(tn).all(axis=1) & np.isfinite(pn).all(axis=1)
+            & np.isfinite(s_true) & np.isfinite(s_pred)
+            & (s_true >= 1e-6) & (s_pred >= 1e-8)
+        )
+        true_windows = tn.swapaxes(1, 2)[valid]
+        pred_windows = pn.swapaxes(1, 2)[valid]
+        true_ac = (true_windows - true_windows.mean(axis=1, keepdims=True)) / s_true[valid, None]
+        pred_ac = (pred_windows - pred_windows.mean(axis=1, keepdims=True)) / s_pred[valid, None]
+        corr = np.full_like(s_true, np.nan)
+        corr[valid] = np.clip(np.mean(true_ac * pred_ac, axis=1), -1.0, 1.0)
+        window_stats.append(np.stack((s_pred, s_true, corr), axis=-1))
+
         file_names = batch.get("file_name")
         if file_names is None:
             file_names = ["__unknown__"] * y_true.shape[0]
@@ -251,7 +270,44 @@ def validate(model, val_loader, epoch: int, scaler: FeatureScaler) -> Tuple[floa
                 "rmse_persist_fc", "rmse_persist_ft",
             )
         }
+    stats = np.concatenate(window_stats, axis=0) if window_stats else np.empty((0, 2, 3))
+    for idx, ch in enumerate(("fc", "ft")):
+        s_pred, s_true, corr = stats[:, idx, :].T
+        mean_pred = _nanmean_safe(s_pred)
+        mean_true = _nanmean_safe(s_true)
+        mean_corr = _nanmean_safe(corr)
+        ratio = None
+        if not np.isfinite(s_pred).all():
+            ratio = float("nan")
+        elif np.isfinite(mean_pred) and np.isfinite(mean_true) and mean_true >= 1e-6:
+            ratio = mean_pred / mean_true
+        metrics[f"win_pred_std_{ch}"] = mean_pred if np.isfinite(mean_pred) else None
+        metrics[f"win_true_std_{ch}"] = mean_true if np.isfinite(mean_true) else None
+        metrics[f"win_std_ratio_{ch}"] = ratio
+        metrics[f"win_ac_corr_{ch}"] = mean_corr if np.isfinite(mean_corr) else None
     return avg, avg_dict, metrics
+
+
+def _build_lr_scheduler(optimizer, steps_per_epoch: int):
+    lr = float(config.HYPERPARAMS["lr"])
+    min_lr = float(config.HYPERPARAMS.get("min_lr", 1e-5))
+    warmup_epochs = float(config.HYPERPARAMS.get("warmup_epochs", 2))
+    warmup_start_factor = float(config.HYPERPARAMS.get("warmup_start_factor", 0.1))
+    cosine_epochs = float(config.HYPERPARAMS.get("cosine_epochs", 40))
+    warmup_steps = max(1, int(round(warmup_epochs * steps_per_epoch))) if warmup_epochs > 0 else 0
+    cosine_steps = max(1, int(round(cosine_epochs * steps_per_epoch)))
+    min_factor = min(max(min_lr / max(lr, 1e-12), 0.0), 1.0)
+    start_factor = min(max(warmup_start_factor, 1e-6), 1.0)
+
+    def lr_lambda(step):
+        if warmup_steps > 0 and step < warmup_steps:
+            return start_factor + (1.0 - start_factor) * (step / warmup_steps)
+        if step < warmup_steps + cosine_steps:
+            progress = (step - warmup_steps) / cosine_steps
+            return min_factor + 0.5 * (1.0 - min_factor) * (1.0 + math.cos(math.pi * progress))
+        return min_factor
+
+    return optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
 def train(*, skip_diagnose: bool = False) -> None:
@@ -290,21 +346,19 @@ def train(*, skip_diagnose: bool = False) -> None:
         lr=config.HYPERPARAMS["lr"],
         weight_decay=float(config.HYPERPARAMS.get("weight_decay", 0.0)),
     )
-    scheduler = optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=config.HYPERPARAMS["lr"],
-        steps_per_epoch=steps_per_epoch,
-        epochs=config.HYPERPARAMS["max_epochs"],
-        pct_start=0.1,
-        anneal_strategy="cos",
-    )
+    scheduler = _build_lr_scheduler(optimizer, steps_per_epoch)
+    warmup_epochs = float(config.HYPERPARAMS.get("warmup_epochs", 2))
+    cosine_epochs = float(config.HYPERPARAMS.get("cosine_epochs", 40))
+    warmup_steps = max(1, int(round(warmup_epochs * steps_per_epoch))) if warmup_epochs > 0 else 0
+    cosine_steps = max(1, int(round(cosine_epochs * steps_per_epoch)))
     print(
         f"训练样本：{len(train_loader.dataset)}，验证：{len(val_loader.dataset)}，"
         f"测试：{len(test_loader.dataset)}"
     )
     print(
         f"每 epoch {steps_per_epoch} batch，"
-        f"OneCycleLR 总步数={steps_per_epoch * config.HYPERPARAMS['max_epochs']}"
+        f"warmup={warmup_steps} 步，cosine={cosine_steps} 步，"
+        f"peak/min lr={float(config.HYPERPARAMS['lr']):.3g}/{float(config.HYPERPARAMS.get('min_lr', 1e-5)):.3g}"
     )
     print(
         f"力范围：Fc=[{scaler.force_min['Fc']:.4f}, {scaler.force_max['Fc']:.4f}] N, "
@@ -315,6 +369,10 @@ def train(*, skip_diagnose: bool = False) -> None:
         f"Vt=[{scaler.vib_min['Vt']:.4g}, {scaler.vib_max['Vt']:.4g}]"
     )
 
+    window_metric_keys = (
+        "win_pred_std_fc", "win_pred_std_ft", "win_std_ratio_fc", "win_std_ratio_ft",
+        "win_ac_corr_fc", "win_ac_corr_ft",
+    )
     history = {
         "run_name": run_name,
         "training_mode": config.training_mode(),
@@ -333,9 +391,12 @@ def train(*, skip_diagnose: bool = False) -> None:
         "val_rmse_fc_h005": [],
         "val_rmse_ft_h005": [],
         "val_rmse_persist_h005": [],
+        **{f"val_{key}": [] for key in window_metric_keys},
         "train_loss_breakdown": [],
         "val_loss_breakdown": [],
         "tf_ratio_history": [],
+        "lr_history": [],
+        "grad_clip_frac_history": [],
         "best_metric": config.get_selection_metric(),
         "best_epoch": 0,
         "best_val_loss": float("inf"),
@@ -354,6 +415,7 @@ def train(*, skip_diagnose: bool = False) -> None:
             "pred_len": config.PRED_LEN_FC,
             "slide_step": config.TRAIN_SLIDE_STEP_FC,
             "infer_stride": config.INFER_STRIDE_FC,
+            "decoder_mode": "residual_1rev_anchor",
             "vib_ratio_model": config.VIB_RATIO_MODEL,
             "force_channels": list(FORCE_CHANNELS),
             "vib_channels": list(VIB_CHANNELS),
@@ -375,6 +437,8 @@ def train(*, skip_diagnose: bool = False) -> None:
     best_val_physics = float("inf")
     patience = 0
     es_patience = int(config.HYPERPARAMS["early_stopping_patience"])
+    warmup_epochs_int = int(math.ceil(float(config.HYPERPARAMS.get("warmup_epochs", 0))))
+    collapse_streak = {"Fc": 0, "Ft": 0}
     print(f"选模/早停指标={selection_metric}，patience={es_patience}，可竞争 epoch>={select_from_epoch}（mode={mode}）")
 
     diag_log_path = output_dir / "diagnosis_epoch.jsonl"
@@ -389,6 +453,8 @@ def train(*, skip_diagnose: bool = False) -> None:
         batch_losses = []
         train_loss_dicts: list[dict] = []
         grad_norms: list[float] = []
+        step_lrs: list[float] = []
+        grad_clip = float(config.HYPERPARAMS["grad_clip"])
 
         for batch_i, batch in enumerate(train_loader):
             batch = {k: v.to(config.device) if hasattr(v, "to") else v for k, v in batch.items()}
@@ -396,15 +462,18 @@ def train(*, skip_diagnose: bool = False) -> None:
             loss, ld, _ = _compute_loss(model, batch, epoch, scaler)
             assert_finite_loss(loss, epoch=epoch, batch_i=batch_i)
             loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), config.HYPERPARAMS["grad_clip"])
+            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             gn_f = float(gn.item()) if torch.is_tensor(gn) else float(gn)
             assert_finite_grad(gn_f, epoch=epoch, batch_i=batch_i)
+            step_lrs.append(float(optimizer.param_groups[0]["lr"]))
             optimizer.step()
             scheduler.step()
             batch_losses.append(loss.item())
             train_loss_dicts.append(ld)
             grad_norms.append(gn_f)
 
+        epoch_lr = float(np.mean(step_lrs)) if step_lrs else float(optimizer.param_groups[0]["lr"])
+        grad_clip_frac = float(np.mean([g > grad_clip for g in grad_norms])) if grad_norms else 0.0
         train_loss = float(np.mean(batch_losses))
         val_loss, val_dict, vm = validate(model, val_loader, epoch, scaler)
         train_avg_dict = (
@@ -431,6 +500,22 @@ def train(*, skip_diagnose: bool = False) -> None:
         history["val_rmse_persist_h005"].append(vm["rmse_persist"])
         history["train_loss_breakdown"].append(_enrich_loss_breakdown(train_avg_dict))
         history["val_loss_breakdown"].append(_enrich_loss_breakdown(val_dict))
+        history["lr_history"].append(epoch_lr)
+        history["grad_clip_frac_history"].append(grad_clip_frac)
+        window_log = {}
+        for key in window_metric_keys:
+            value = vm[key]
+            log_key = f"val_{key}"
+            window_log[log_key] = value if value is not None and np.isfinite(value) else None
+            history[log_key].append(window_log[log_key])
+
+        if epoch > warmup_epochs_int:
+            for ch in collapse_streak:
+                ratio = vm[f"win_std_ratio_{ch.lower()}"]
+                if ratio is not None and np.isfinite(ratio) and ratio < 0.25:
+                    collapse_streak[ch] += 1
+                else:
+                    collapse_streak[ch] = 0
 
         mean_grad = float(np.mean(grad_norms)) if grad_norms else float("nan")
         diag_checks = check_epoch_health(
@@ -441,6 +526,12 @@ def train(*, skip_diagnose: bool = False) -> None:
             persist_r2=vm["persist_r2"],
             mean_grad_norm=mean_grad,
             force_pred_std=vm["pred_std"],
+            win_std_ratio_fc=vm["win_std_ratio_fc"],
+            win_std_ratio_ft=vm["win_std_ratio_ft"],
+            win_ac_corr_fc=vm["win_ac_corr_fc"],
+            win_ac_corr_ft=vm["win_ac_corr_ft"],
+            warmup_epochs=warmup_epochs_int,
+            collapse_streak=dict(collapse_streak),
         )
         append_epoch_log(
             diag_log_path,
@@ -454,10 +545,20 @@ def train(*, skip_diagnose: bool = False) -> None:
                 "persist_r2": vm["persist_r2"],
                 "delta_r2": vm["delta_r2"],
                 "mean_grad_norm": mean_grad,
+                "lr": epoch_lr,
+                "grad_clip_frac": grad_clip_frac,
+                **window_log,
             },
         )
 
         lam = config.get_lambdas(epoch)
+        ratio_fc, ratio_ft, corr_fc, corr_ft = (
+            "n/a" if value is None else f"{value:.3f}"
+            for value in (
+                window_log["val_win_std_ratio_fc"], window_log["val_win_std_ratio_ft"],
+                window_log["val_win_ac_corr_fc"], window_log["val_win_ac_corr_ft"],
+            )
+        )
         print(
             f"Epoch {epoch:4d} | total train/val={train_loss:.6f}/{val_loss:.6f} | "
             f"data={train_data:.6f}/{val_data:.6f} | "
@@ -465,6 +566,8 @@ def train(*, skip_diagnose: bool = False) -> None:
             f"persist={vm['persist_r2']:.4f}, Δ={vm['delta_r2']:+.4f}) | "
             f"RMSE Fc={vm['rmse_fc']:.4f}/{vm['rmse_persist_fc']:.4f} "
             f"Ft={vm['rmse_ft']:.4f}/{vm['rmse_persist_ft']:.4f} N | "
+            f"lr={epoch_lr:.3g} clip={grad_clip_frac:.1%} | "
+            f"win_ratio(Fc/Ft)={ratio_fc}/{ratio_ft} r_ac(Fc/Ft)={corr_fc}/{corr_ft} | "
             f"lam=[{lam['lambda_physics']:.4g},{lam['lambda_strain']:.4g},{lam['lambda_temp_range']:.4g}]"
         )
         print(f"  train | {_format_loss_breakdown(train_avg_dict)}")
@@ -508,7 +611,7 @@ def train(*, skip_diagnose: bool = False) -> None:
             save_best = True
         else:
             save_best = False
-            if eligible:
+            if eligible and epoch > warmup_epochs_int:
                 patience += 1
 
         print(
@@ -562,7 +665,7 @@ def train(*, skip_diagnose: bool = False) -> None:
                 output_dir / f"checkpoint_epoch_{epoch}.pt",
             )
 
-        if eligible and patience >= es_patience:
+        if eligible and epoch > warmup_epochs_int and patience >= es_patience:
             print(f"Early stop @ epoch {epoch}")
             break
 
