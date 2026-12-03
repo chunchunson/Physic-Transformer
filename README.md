@@ -7,13 +7,13 @@
 | 项 | 做法 |
 |----|------|
 | c/t 两路 | c 路为 Fc = Fz、Vc = vib_x，t 路为 Ft = Fx、Vt = vib_z。张量末维固定为力 `[Fc, Ft]`、振动 `[Vc, Vt]` |
-| 窗口 | 力 10 kHz，1500 点上下文（0.15 s）→ 500 点预测（0.05 s）。训练、验证、测试及预测均以 500 点为步长，预测块互不重叠 |
+| 窗口 | 力 10 kHz，1500 点上下文（0.15 s）→ 50 点预测（0.005 s，即 5 ms）。训练滑窗步长为 101 点，验证、测试及推理步长为 50 点，评估时预测块互不重叠 |
 | 振动 | 原生振动 20 kHz，模型内 `VIB_RATIO_MODEL = 2`。原生比率为 1 时按零阶保持重复到 2 |
 | 稳态 | 整段稳态滤波后，训练、验证、测试和预测统一按 `Dataset/steady_2s/` 的元数据裁出每个文件的 2 秒段 |
 | 归一化 | Fc、Ft、Vc、Vt 分通道 Min-Max，统计量只来自训练文件的 2 秒段，训练范围映射到 `[-1, 1]`。切深 1–5 μm、转速 800–1500 rpm、进给 1–2 mm/min 分别映射到 `[0, 1]`。切深 6、7 μm 可超出归一化范围 |
-| 解码 | 非自回归并行块预测。Decoder 将上下文末样本 `[Fc, Ft]` 重复 500 步，并拼接归一化工况 `(alpha_p, n, v_f)`。编码器只看上下文力和振动及其特征。未来真实力仅作标签，Decoder 无因果掩码 |
+| 解码 | 非自回归并行块预测。Decoder 在 1–5 ms 的五个节点查询上下文，输入为末点相对力、一转锚点、归一化工况和主轴相位时间特征。未来真实力仅作标签 |
 | 训练模式 | `data_driven` 的三项物理损失权重全为 0。`physics_guided` 自第 1 轮起使用固定权重 |
-| 选模 | 两种模式均从 epoch 1 起按验证 `L_data` 选 `best.pt`，早停 patience 为 50 |
+| 选模 | 两种模式均从 epoch 1 起按验证 `L_data` 选 `best.pt`，早停 patience 为 15（2 轮线性 warmup 期不计入早停），余弦退火 40 轮（lr 2e-4 → 1e-5），最大 80 轮 |
 
 运行名中的 `_ss0.2` 来自 `SS_FINAL_RATIO`，预测参数 `--mode tf` 也沿用旧命名。两者仅为兼容标记，当前实现无课程采样或 Teacher Forcing。
 
@@ -76,30 +76,33 @@ Dataset/Data_raw/data/Data_cutting/ + Dataset/Data_raw/data/data_vibration/
 
 ## 模型和损失
 
-`model_transformer_dual.py` 的 `PINN_Transformer_Dual` 采用 Fusion B + PE Proposal A，共 4,223,365 个可训练参数。
+`PINN_Transformer_Dual` 采用 Slim P2-A（`patch_phase_slim`），共有 451,589 个可训练参数。锚点 `anchor` 是每个窗口末尾一转内 Fc/Ft 的均值。两路分别对 Fc/Vc、Ft/Vt 分块编码，每块覆盖 1 ms。
 
 ```text
-c/t 各路力特征 [B, 1500, 6] = [F_ch, ε, T, alpha_p, n, v_f]
-c/t 各路振动   [B, 3000, 1] = Vc 或 Vt
-→ 两路独立嵌入至 d_branch=128，再各自做 LocalForceVibCrossAttention
-  每个力点仅关注对应的 2 个振动子步，4 头，子步位置参数 substep_pos [1, 2, 128]
-→ 拼接至 d_model=256，施加 SinusoidalPositionalEncoding(offset=0)，位置 0..1499
-→ 3 层 Transformer Encoder，memory 时序均值经 head_edot 得到每窗应变率
-→ 3 层 Transformer Decoder，复用同一 256 维位置编码
-  offset=memory.size(1)，位置 1500..1999，无 tgt_mask
-→ head_force [B, 500, 2]、head_eps [B, 500]、head_t [B, 500]
+每路力 [F_ch − anchor_ch, ε, T] → 1D-CNN（P=10，步长 10）→ 150 个 48 维块
+  加入 anchor_ch、归一化工况 (alpha_p, n, v_f) 和 9 维相位时间特征
+每路振动 [v, |v|] → 步长 2 和 10 的两层 1D-CNN → 150 个 48 维块
+  每块 20 个振动点，加入 mean(|v|) 与 RMS 的线性投影
+对应力块和振动块 → 逐块 sigmoid 门控，将振动投影加到力特征上
+c/t 两路拼接 → 共享 2 层 Transformer Encoder → memory [B, 150, 96]
+5 个节点查询 → 共享 2 层 Transformer Decoder → 节点特征 [B, 5, 96]
+  力头 → 5 个相对力节点，前接 t=0 的 last_rel → 分段线性插值并加回 anchor → [B, 50, 2]
+  应变和温度头 → 各 5 个 sigmoid 节点 → 线性插值 → 各 [B, 50]
+memory 的时间均值与 anchor 拼接 → 每窗应变率 [B]，在配置的对数区间内映射
 ```
 
-融合前无全局位置编码。Encoder 和 Decoder 均为 8 头、`dim_ff=512`、GELU、`norm_first=True`。力头末层为线性层，无 `[-1.5, 1.5]` 硬截断。应变、温度头用 sigmoid；`data_driven` 仅监督力头。
+编码器和解码器均使用 `d_model=96`、4 个注意力头、`dim_ff=192`、GELU 和 `norm_first=True`。两者的时钟均以上下文末端为零点。上下文块中心位于 −1495 至 −5 个采样步，预测节点位于 +10、+20、+30、+40、+50 步。每个时刻取主轴前 K=4 阶谐波的正弦与余弦（ω = 2π × rpm/60），再加上相对步数除以 1500，共 9 维。
+
+`last_rel = force_ctx[:, -1:, :] - anchor` 将插值曲线起点固定在最后一次力观测。输出从下一采样点开始，在每个整毫秒处经过对应预测节点。`data_driven` 仅监督力头。
 
 `loss.py` 的总损失为 `L = L_data + λ_physics·L_physics + λ_strain·L_strain + λ_temp·L_temp`。
 
-- `L_data` 为归一化 Fc/Ft 的 MSE，加上权重为 0.15 的分通道方差惩罚。惩罚取两路预测与真值方差差值的平方再平均。`data_fc`、`data_ft` 分别记录两路 MSE。
-- `L_physics` 约束预测窗均值的合力幅值 `sqrt(Fc^2 + Ft^2 + 1e-12)`（N）。`physics_force_model` 默认取 `micro_turning_res`，目标为 `F_phys = c_s*F_shear + k_p*Le`。剪切项用每转进给 f 代替原式的 α_t = ap，`k_p*Le` 为刃口犁削力。残差按两路力跨度的合成尺度归一化后求 MSE。消融时取 `legacy_eq15`，目标切回原 Eq. 15。
+- `L_data` 为归一化 Fc/Ft 的加权 MSE，默认等权 0.5:0.5（`LOSS_WEIGHT_FC = 0.5`、`LOSS_WEIGHT_FT = 0.5`）。可选的分通道方差惩罚默认关闭，启用时权重为 0.15。`data_fc`、`data_ft` 分别记录各通道的 MSE。
+- `L_physics` 约束预测窗均值的合力幅值 `sqrt(Fc^2 + Ft^2 + 1e-12)`（N）。`physics_force_model` 默认取 `micro_turning_res`，目标为 `F_phys = c_s*F_shear + k_p*Le`。剪切项用每转进给 f 代替原式的 α_t = ap，`k_p*Le` 为刃口犁削力。残差按两路力跨度的合成尺度归一化后求 MSE。消融时取 `legacy_eq15`，目标切回原 Eq. 15。 `config.py` 已内置默认值 `c_s = 0.6746`、`k_p = 13.454 N/mm`（`edot_ref = 3162.3`）。可选运行 `calibrate_physics.py`，生成严格仅使用训练集的校准 JSON 以覆盖默认值。
 - `L_strain` 约束预测窗内的平均应变接近 Oxley 参考应变（公式 6，`eps_ref = 1`）。
 - `L_temp` 包含温度范围项及每窗参考温度项。`T_ref_K` 由过去 0.15 s 的 Fc 均值（N）、切深和每转进给 `f = 1000 * v_f / n_rpm`（μm/rev，`v_f` 为 mm/min）计算，限在 `[T_MIN, T_MAX]`。下界为室温，上界 `T_MAX = 1200 K`。考虑微车削低佩克莱数下的热传导，热量分配系数由宏观默认值 0.8 调为 `HEAT_TO_CHIP = 0.25`，避免小进给工况在 1200 K 上限饱和，仍为可调常数。
 
-`config.py` 从 `Dataset/PINN_constants.json` 读取材料与几何常数。F_i 由含刃口半径（500 μm）的几何因子乘以公式 2、3、4 的组合应力计算。公式 9 用 `d_um = 10`，公式 3 的晶界项用 `d_m = 1e-5` m。
+`config.py` 从 `Dataset/PINN_constants.json` 读取材料与几何常数。默认 `micro_turning_res` 基于刃口半径（500 μm）接触弧长 Le、每转进给 f 与公式 2、3、4 组合应力计算微车削合力；`legacy_eq15` 消融模式沿用原 Eq. 15 几何因子。公式 9 用 `d_um = 10`，公式 3 的晶界项用 `d_m = 1e-5` m。
 
 ## 命令与输出
 
@@ -110,7 +113,7 @@ python process_dualrate.py
 python data_loader_dual.py --smoke
 python diagnose_transformer_dual.py
 
-python calibrate_physics.py
+python calibrate_physics.py  # 可选，默认系数已内置
 python train_transformer_dual.py --training-mode data_driven
 python train_transformer_dual.py --training-mode physics_guided
 
@@ -127,16 +130,16 @@ python plot_exp_vs_baseline_compare.py
 
 | 模式 | 默认运行名 `{run_name}` |
 |------|------------------------|
-| `data_driven` | `transformer_dual_data_driven_c1500p500_r2_ss0.2` |
-| `physics_guided` | `transformer_dual_physics_guided_c1500p500_r2_ss0.2_lp0p002` |
+| `data_driven` | `transformer_dual_data_driven_c1500p50_r2_ss0.2` |
+| `physics_guided` | `transformer_dual_physics_guided_c1500p50_r2_ss0.2_lp0p002` |
 
 - 检查点与训练日志位于 `checkpoints/{run_name}/`，预测文件为 `predictions/{run_name}/{file_name}_pred_dual_tf.npz`。
-- 评估图位于 `results/figures_data/{run_name}/`。报告为 `results/transformer_evaluation_report_dual_data_driven_p500.json` 和 `results/transformer_evaluation_report_dual_physics_guided_p500_lp0p002.json`。
+- 评估图位于 `results/figures_data/{run_name}/`。报告为 `results/transformer_evaluation_report_dual_data_driven_p50.json` 和 `results/transformer_evaluation_report_dual_physics_guided_p50_lp0p002.json`。
 - 红蓝对比图脚本按当前配置读取两种模式的预测，并按物理权重生成输出目录。当前默认写入 `results/figures_data/compare_tf_2s_lp0p002/`，每个测试文件输出 Fc/Ft 的 `{file_name}_{ch}_tf_overlay.png` 及 `{file_name}_tf_metrics.png`。
 
 ## 双通道测试结果（待跑）
 
-两种模式均需从头训练。旧单通道检查点与当前模型不兼容。下表待填入各测试范围内逐文件计算后跨文件平均的 Fc/Ft 指标。
+两种模式均需从头训练。旧单通道及旧版逐点 `p500` 检查点均与当前 `patch_phase_slim`（`p50`）不兼容，`predict_transformer_dual.py` 会按 `dual.arch`、`pred_len` 与权重维度严格校验。下表待填入各测试范围内逐文件计算后跨文件平均的 Fc/Ft 指标。
 
 | 运行 | 测试范围 | 文件数 | Fc RMSE (N) | Fc R² | Ft RMSE (N) | Ft R² |
 |------|----------|-------:|------------:|------:|------------:|------:|
@@ -159,11 +162,12 @@ python plot_exp_vs_baseline_compare.py
 | `data_loader_dual.py` | 读划分，裁 2 秒段，统计训练集四通道极值，构建滑窗 DataLoader |
 | `data_utils.py` | 工况表、实验组、对齐数据及划分的共用读写与解析 |
 | `scaler.py` | 四通道独立 Min-Max、工况和物理量归一化及 scaler 序列化 |
-| `model_transformer_dual.py` | c/t 局部力–振融合、共享位置编码、并行编码解码及输出头 |
-| `formulas.py` | Eq. 15 内部剪切力、材料本构、合力和窗口参考应变与温度 |
+| `model_transformer_dual.py` | c/t 分块卷积、振动包络门控融合、主轴相位条件和节点插值 |
+| `formulas.py` | 微车削合力公式（`formula_1_micro_turning_res`）及 Eq. 15 消融公式、材料本构、窗口参考应变与温度 |
+| `calibrate_physics.py` | 基于训练集稳态均值非负 OLS 标定微车削合力系数 c_s、k_p（可选，config.py 已内置默认值） |
 | `loss.py` | 双通道数据损失及合力、应变、温度约束 |
 | `train_transformer_dual.py` | 两种模式训练、逐文件验证、早停、保存检查点及历史 |
-| `diagnose_transformer_dual.py` | 开训前检查划分、张量、位置编码、解码和梯度，训练中检查数值健康 |
+| `diagnose_transformer_dual.py` | 开训前检查划分、张量、相位时间轴、解码和梯度，训练中检查数值健康 |
 | `predict_transformer_dual.py` | 对 2 秒稳态段逐块预测，输出双通道预测、基线和评估掩码 |
 | `evaluate_transformer_dual.py` | 读取测试预测，按文件、通道及切深子集汇总指标，生成报告与图 |
 | `eval_utils.py` | 通用回归指标和单文件预测绘图 |
@@ -175,4 +179,5 @@ python plot_exp_vs_baseline_compare.py
 - 物理公式中的 `formula_1_F`、`shear_angle_formula` 与尺寸效应系数。Eq. 15 由 `formula_1_complete` 计算，剪切角来自材料常数文件。
 - `USE_FORCE_CHANNEL`、`USE_VIB_CHANNEL` 及旧单通道的模型、归一化与预测接口。`Processed_dual` 的写入字段已去掉 Fy、vib_y 及对应原始信号。
 - 分支全局位置编码 `pos_enc_branch`、`_causal_mask`、自回归预测、课程采样及预测力和物理损失路径中的 `[-1.5, 1.5]` 硬截断。
-- `t_norm`、主轴相位、旧的 `FILE_SPLIT` 及力降采样到 1 kHz 的入口。
+- `t_norm`、旧的 `FILE_SPLIT` 及力降采样到 1 kHz 的入口。
+- 逐点高频 `SinusoidalPositionalEncoding` 与 2 子步 `LocalForceVibCrossAttention`（`substep_pos`），已替换为 Slim P2-A 主轴相位特征与局部振动包络门控。

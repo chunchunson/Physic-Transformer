@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-train_transformer_dual.py — 双速率 c/t 双通道 Seq2Seq 训练（1500→500 @ 10 kHz）
+train_transformer_dual.py — 双速率 c/t 双通道 Seq2Seq 训练（1500→50 @ 10 kHz）
 """
 
 from __future__ import annotations
@@ -418,6 +418,15 @@ def train(*, skip_diagnose: bool = False) -> None:
             "slide_step": config.TRAIN_SLIDE_STEP_FC,
             "infer_stride": config.INFER_STRIDE_FC,
             "decoder_mode": "residual_1rev_anchor",
+            "arch": config.MODEL_ARCH,
+            "patch_size_fc": config.PATCH_SIZE_FC,
+            "spindle_harmonics": config.SPINDLE_HARMONICS,
+            "d_model": config.D_MODEL,
+            "nhead": config.NHEAD,
+            "num_layers": config.NUM_LAYERS,
+            "dim_ff": config.DIM_FF,
+            "physics_force_model": config.HYPERPARAMS.get("physics_force_model", config.PHYSICS_FORCE_MODEL),
+            "physics_calibration": config.get_physics_calibration(),
             "vib_ratio_model": config.VIB_RATIO_MODEL,
             "force_channels": list(FORCE_CHANNELS),
             "vib_channels": list(VIB_CHANNELS),

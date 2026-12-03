@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-model_transformer_dual.py — 双速率 c/t 双分支力–振 Seq2Seq（Fusion 方案 B）
-
-Encoder：
-  c 路：力 (Fc, ε, T, α_p, n, v_f) @ context_len ↔ 振动 (Vc) @ context_len * vib_ratio → LocalCrossAttn (d=128)
-  t 路：力 (Ft, ε, T, α_p, n, v_f) @ context_len ↔ 振动 (Vt) @ context_len * vib_ratio → LocalCrossAttn (d=128)
-  两路沿特征维拼接为 d_model=256 → 共享 Transformer Encoder
-  应变率由编码器对这 1500 点的汇总给出，不作为输入
-Decoder：
-  上下文最后一步 [Fc, Ft] 复制 pred_len 步 + 工况条件 (α_p, n, v_f)，预测 [Fc, Ft] / ε / T
-"""
+"""双速率 Slim P2-A：局部力–振块融合、主轴相位条件与线性插值预测。"""
 
 from __future__ import annotations
 
@@ -18,141 +8,126 @@ from typing import Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 import config
 
 
-class SinusoidalPositionalEncoding(nn.Module):
-    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 4096):
+class ForcePatchTokenizer(nn.Module):
+    def __init__(self, patch_size: int, width: int, cond_dim: int):
         super().__init__()
-        self.dropout = nn.Dropout(dropout)
-        pe = torch.zeros(max_len, d_model)
-        position = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
-        div_term = torch.exp(
-            torch.arange(0, d_model, 2, dtype=torch.float32) * (-math.log(10000.0) / d_model)
-        )
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-        self.register_buffer("pe", pe.unsqueeze(0))
+        self.patch_conv = nn.Conv1d(3, width, kernel_size=patch_size, stride=patch_size)
+        self.local_conv = nn.Conv1d(width, width, kernel_size=3, padding=1)
+        self.cond_proj = nn.Linear(cond_dim, width)
+        self.norm = nn.LayerNorm(width)
 
-    def forward(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
-        if offset < 0 or offset + x.size(1) > self.pe.size(1):
-            raise ValueError(f"位置编码超出范围: offset={offset}, len={x.size(1)}, max_len={self.pe.size(1)}")
-        x = x + self.pe[:, offset : offset + x.size(1), :]
-        return self.dropout(x)
+    def forward(self, sequence: torch.Tensor, condition: torch.Tensor) -> torch.Tensor:
+        patches = self.local_conv(F.gelu(self.patch_conv(sequence))).transpose(1, 2)
+        return self.norm(patches + self.cond_proj(condition))
 
 
-class LocalForceVibCrossAttention(nn.Module):
-    """每个力时刻只看对应的 r 个振动点，用可学习的位置嵌入区分窗口内的振动子步。"""
-
-    def __init__(self, d_model: int, nhead: int, vib_ratio: int, dropout: float):
+class VibPatchTokenizer(nn.Module):
+    def __init__(self, patch_size: int, vib_ratio: int, width: int):
         super().__init__()
-        self.vib_ratio = int(vib_ratio)
-        self.substep_pos = nn.Parameter(torch.zeros(1, self.vib_ratio, d_model))
-        nn.init.normal_(self.substep_pos, mean=0.0, std=0.02)
-        self.attn = nn.MultiheadAttention(
-            d_model, nhead, dropout=dropout, batch_first=True
-        )
-        self.norm = nn.LayerNorm(d_model)
+        self.samples_per_patch = patch_size * vib_ratio
+        self.sample_conv = nn.Conv1d(2, width // 2, kernel_size=5, stride=vib_ratio, padding=2)
+        self.patch_conv = nn.Conv1d(width // 2, width, kernel_size=patch_size, stride=patch_size)
+        self.env_proj = nn.Linear(2, width)
+        self.norm = nn.LayerNorm(width)
+
+    def forward(self, vib: torch.Tensor) -> torch.Tensor:
+        signal = torch.cat([vib, vib.abs()], dim=-1).transpose(1, 2)
+        features = F.gelu(self.sample_conv(signal))
+        features = F.gelu(self.patch_conv(features)).transpose(1, 2)
+        patches = vib.reshape(vib.size(0), -1, self.samples_per_patch)
+        mean_abs = patches.abs().mean(dim=-1)
+        rms = (patches.square().mean(dim=-1) + 1e-8).sqrt()
+        envelope = torch.stack([mean_abs, rms], dim=-1)
+        return self.norm(features + self.env_proj(envelope))
+
+
+class LocalGatedVibFusion(nn.Module):
+    def __init__(self, width: int, dropout: float):
+        super().__init__()
+        self.gate_proj = nn.Linear(2 * width, width)
+        self.val_proj = nn.Linear(width, width)
         self.dropout = nn.Dropout(dropout)
+        self.norm = nn.LayerNorm(width)
 
     def forward(self, force_h: torch.Tensor, vib_h: torch.Tensor) -> torch.Tensor:
-        # force_h: [B, L, D], vib_h: [B, L*r, D]
-        b, length, d_model = force_h.shape
-        r = self.vib_ratio
-        if vib_h.size(1) != length * r:
-            raise ValueError(
-                f"vib 长度 {vib_h.size(1)} 与 force*{r}={length * r} 不一致"
-            )
-        q = force_h.reshape(b * length, 1, d_model)
-        kv = vib_h.reshape(b * length, r, d_model) + self.substep_pos
-        out, _ = self.attn(q, kv, kv, need_weights=False)
-        out = out.reshape(b, length, d_model)
-        return self.norm(force_h + self.dropout(out))
+        gate = torch.sigmoid(self.gate_proj(torch.cat([force_h, vib_h], dim=-1)))
+        return self.norm(force_h + self.dropout(gate * self.val_proj(vib_h)))
 
 
 class PINN_Transformer_Dual(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.context_len = config.CONTEXT_LEN_FC
-        self.pred_len = config.PRED_LEN_FC
-        self.vib_ratio = config.VIB_RATIO_MODEL
+        self.arch_name = str(config.MODEL_ARCH)
+        self.context_len = int(config.CONTEXT_LEN_FC)
+        self.pred_len = int(config.PRED_LEN_FC)
+        self.vib_ratio = int(config.VIB_RATIO_MODEL)
+        self.patch_size = int(config.PATCH_SIZE_FC)
+        self.spindle_harmonics = int(config.SPINDLE_HARMONICS)
+        self.d_model = int(config.D_MODEL)
+        nhead = int(config.NHEAD)
+        if (self.patch_size <= 0 or self.context_len % self.patch_size
+                or self.pred_len % self.patch_size):
+            raise ValueError("patch_size must be positive and divide context_len and pred_len")
+        if nhead <= 0 or self.d_model % 2 or self.d_model % nhead:
+            raise ValueError("d_model must be even and divisible by a positive nhead")
+        self.d_branch = self.d_model // 2
+        self.n_ctx_patches = self.context_len // self.patch_size
+        self.n_pred_patches = self.pred_len // self.patch_size
+        self.out_force_dim = 2
 
-        d_model = 256
-        nhead = 8
-        d_branch = d_model // 2   # 128
-        nhead_branch = nhead // 2  # 4
-        num_layers = 3
-        dim_ff = 512
+        phase_dim = 2 * self.spindle_harmonics + 1
         dropout = float(config.HYPERPARAMS.get("dropout", 0.1))
+        self.force_patch_c = ForcePatchTokenizer(self.patch_size, self.d_branch, 4 + phase_dim)
+        self.force_patch_t = ForcePatchTokenizer(self.patch_size, self.d_branch, 4 + phase_dim)
+        self.vib_patch_c = VibPatchTokenizer(self.patch_size, self.vib_ratio, self.d_branch)
+        self.vib_patch_t = VibPatchTokenizer(self.patch_size, self.vib_ratio, self.d_branch)
+        self.vib_fusion_c = LocalGatedVibFusion(self.d_branch, dropout)
+        self.vib_fusion_t = LocalGatedVibFusion(self.d_branch, dropout)
 
-        self.src_dim = 6        # 单路力特征: F_ch, eps, T, alpha_p, n_rpm, v_f
-        self.vib_dim = 1        # 单路振动特征: Vc 或 Vt
-        self.tgt_dim = 5        # Decoder: Fc_shift, Ft_shift, alpha_p, n_rpm, v_f
-        self.out_force_dim = 2  # 输出两路力: (Fc, Ft)
-
-        # c 路（Fc ↔ Vc）与 t 路（Ft ↔ Vt）独立嵌入及局部融合
-        self.src_embed_c = nn.Linear(self.src_dim, d_branch)
-        self.vib_embed_c = nn.Linear(self.vib_dim, d_branch)
-        self.cross_fusion_c = LocalForceVibCrossAttention(
-            d_model=d_branch, nhead=nhead_branch, vib_ratio=self.vib_ratio, dropout=dropout
-        )
-
-        self.src_embed_t = nn.Linear(self.src_dim, d_branch)
-        self.vib_embed_t = nn.Linear(self.vib_dim, d_branch)
-        self.cross_fusion_t = LocalForceVibCrossAttention(
-            d_model=d_branch, nhead=nhead_branch, vib_ratio=self.vib_ratio, dropout=dropout
-        )
-
-        self.tgt_embed = nn.Linear(self.tgt_dim, d_model)
-        self.pos_enc = SinusoidalPositionalEncoding(
-            d_model=d_model, dropout=dropout, max_len=4096
-        )
-
-        enc_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
+        self.tgt_embed = nn.Linear(7 + phase_dim, self.d_model)
+        layer_args = dict(
+            d_model=self.d_model,
             nhead=nhead,
-            dim_feedforward=dim_ff,
+            dim_feedforward=config.DIM_FF,
             dropout=dropout,
             batch_first=True,
             activation="gelu",
             norm_first=True,
         )
-        self.force_encoder = nn.TransformerEncoder(enc_layer, num_layers=num_layers)
-
-        dec_layer = nn.TransformerDecoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=dim_ff,
-            dropout=dropout,
-            batch_first=True,
-            activation="gelu",
-            norm_first=True,
+        self.force_encoder = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(**layer_args), num_layers=config.NUM_LAYERS
         )
-        self.force_decoder = nn.TransformerDecoder(dec_layer, num_layers=num_layers)
-        self.norm = nn.LayerNorm(d_model)
+        self.force_decoder = nn.TransformerDecoder(
+            nn.TransformerDecoderLayer(**layer_args), num_layers=config.NUM_LAYERS
+        )
+        self.norm = nn.LayerNorm(self.d_model)
 
         self.head_force = nn.Sequential(
-            nn.Linear(d_model, d_model // 2),
+            nn.Linear(self.d_model, self.d_branch),
             nn.GELU(),
-            nn.Linear(d_model // 2, self.out_force_dim),
+            nn.Linear(self.d_branch, self.out_force_dim),
         )
         self.head_eps = nn.Sequential(
-            nn.Linear(d_model, d_model // 2),
+            nn.Linear(self.d_model, self.d_branch),
             nn.GELU(),
-            nn.Linear(d_model // 2, 1),
+            nn.Linear(self.d_branch, 1),
             nn.Sigmoid(),
         )
         self.head_t = nn.Sequential(
-            nn.Linear(d_model, d_model // 2),
+            nn.Linear(self.d_model, self.d_branch),
             nn.GELU(),
-            nn.Linear(d_model // 2, 1),
+            nn.Linear(self.d_branch, 1),
             nn.Sigmoid(),
         )
         self.head_edot = nn.Sequential(
-            nn.Linear(d_model, d_model // 2),
+            nn.Linear(self.d_model + 2, self.d_branch),
             nn.GELU(),
-            nn.Linear(d_model // 2, 1),
+            nn.Linear(self.d_branch, 1),
         )
         self._init_weights()
 
@@ -167,77 +142,68 @@ class PINN_Transformer_Dual(nn.Module):
         if self.head_force[-1].bias is not None:
             nn.init.zeros_(self.head_force[-1].bias)
 
-    @staticmethod
-    def _expand_scalar(x: torch.Tensor, seq_len: int) -> torch.Tensor:
-        if x.dim() == 1:
-            x = x.unsqueeze(1)
-        if x.dim() == 2 and x.size(1) == 1:
-            return x.repeat(1, seq_len)
-        return x
+    def _phase_time_features(self, batch: dict, rel_steps_1d: torch.Tensor) -> torch.Tensor:
+        force = batch["force_ctx"]
+        device = force.device
 
-    def _encode_memory(self, batch: dict) -> torch.Tensor:
-        force_ctx = batch["force_ctx"]  # [B, cl, 2] -> (Fc, Ft)
-        vib_ctx = batch["vib_ctx"]      # [B, cl*r, 2] -> (Vc, Vt)
-        if force_ctx.dim() != 3 or force_ctx.size(-1) != 2:
-            raise ValueError(f"期望 force_ctx 为 [B, L, 2]，收到 {tuple(force_ctx.shape)}")
-        if vib_ctx.dim() != 3 or vib_ctx.size(-1) != 2:
-            raise ValueError(f"期望 vib_ctx 为 [B, L*r, 2]，收到 {tuple(vib_ctx.shape)}")
+        def positive_scalar(key: str, fallback: float) -> torch.Tensor:
+            value = batch.get(key)
+            value = torch.as_tensor(
+                fallback if value is None else value, device=device, dtype=torch.float32
+            )
+            value = value.reshape(-1, 1).expand(force.size(0), 1)
+            return torch.where(torch.isfinite(value) & (value > 0), value, fallback)
 
-        fc = force_ctx[:, :, 0]
-        ft = force_ctx[:, :, 1]
-        cl = fc.size(1)
-        eps = batch.get("eps_ctx", torch.full_like(fc, 0.5))
-        T = batch.get("T_ctx", torch.full_like(fc, 0.5))
-        alpha_p = self._expand_scalar(batch["alpha_p"], cl)
-        n_rpm = self._expand_scalar(batch["n_rpm_norm"], cl)
-        v_f = self._expand_scalar(batch["v_f"], cl)
+        rpm = positive_scalar("n_rpm", 1000.0)
+        fs = positive_scalar("fs_fc", float(config.FORCE_FS_HZ))
+        steps = rel_steps_1d.to(device=device, dtype=torch.float32)
+        dt_sec = steps / fs
+        phase = (2 * math.pi * (rpm / 60.0)) * dt_sec
+        orders = torch.arange(1, self.spindle_harmonics + 1, device=device, dtype=torch.float32)
+        angles = phase.unsqueeze(-1) * orders
+        harmonics = torch.stack([angles.sin(), angles.cos()], dim=-1).flatten(-2)
+        rel_time = (steps / float(self.context_len)).expand_as(phase).unsqueeze(-1)
+        return torch.cat([harmonics, rel_time], dim=-1).to(force.dtype)
 
-        src_c = torch.stack([fc, eps, T, alpha_p, n_rpm, v_f], dim=-1)
-        src_t = torch.stack([ft, eps, T, alpha_p, n_rpm, v_f], dim=-1)
-        vc = vib_ctx[:, :, 0:1]
-        vt = vib_ctx[:, :, 1:2]
+    def _patch_conditions(self, batch: dict, steps: torch.Tensor) -> torch.Tensor:
+        phase_time = self._phase_time_features(batch, steps)
+        scalars = torch.stack([
+            batch[key].reshape(phase_time.size(0)) for key in ("alpha_p", "n_rpm_norm", "v_f")
+        ], dim=-1)
+        return torch.cat([scalars[:, None, :].expand(-1, steps.numel(), -1), phase_time], dim=-1)
 
-        h_c = self.cross_fusion_c(self.src_embed_c(src_c), self.vib_embed_c(vc))
-        h_t = self.cross_fusion_t(self.src_embed_t(src_t), self.vib_embed_t(vt))
-        fused = self.pos_enc(torch.cat([h_c, h_t], dim=-1), offset=0)
-        return self.force_encoder(fused)
+    def _encode_memory(self, batch: dict, anchor: torch.Tensor | None = None) -> torch.Tensor:
+        force_ctx, vib_ctx = batch["force_ctx"], batch["vib_ctx"]
+        if force_ctx.ndim != 3 or force_ctx.shape[1:] != (self.context_len, 2):
+            raise ValueError(f"Expected force_ctx [B, {self.context_len}, 2], got {force_ctx.shape}")
+        vib_len = self.context_len * self.vib_ratio
+        if vib_ctx.shape != (force_ctx.size(0), vib_len, 2):
+            raise ValueError(f"Expected vib_ctx [B, {vib_len}, 2], got {vib_ctx.shape}")
+        if anchor is None:
+            anchor = self._compute_anchor(batch)
+        force_ctx_rel = force_ctx - anchor
+        eps = batch.get("eps_ctx")
+        temp = batch.get("T_ctx")
+        if eps is None:
+            eps = torch.full_like(force_ctx[:, :, 0], 0.5)
+        if temp is None:
+            temp = torch.full_like(force_ctx[:, :, 0], 0.5)
 
-    def _build_decoder_features(
-        self,
-        force_shift: torch.Tensor,
-        batch: dict,
-        seq_len: int,
-        offset: int,
-    ) -> torch.Tensor:
-        alpha_p = self._expand_scalar(batch["alpha_p"], seq_len)
-        n_rpm = self._expand_scalar(batch["n_rpm_norm"], seq_len)
-        v_f = self._expand_scalar(batch["v_f"], seq_len)
-        cond = torch.stack([alpha_p, n_rpm, v_f], dim=-1)
-        tgt = torch.cat([force_shift, cond], dim=-1)
-        return self.pos_enc(self.tgt_embed(tgt), offset=offset)
-
-    def _decode_from_memory(
-        self,
-        memory: torch.Tensor,
-        decoder_input: torch.Tensor,
-        batch: dict,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        pl = decoder_input.size(1)
-        tgt = self._build_decoder_features(decoder_input, batch, pl, offset=memory.size(1))
-        y = self.force_decoder(tgt, memory)
-        y = self.norm(y)
-        force = self.head_force(y)        # [B, pl, 2]: (Fc, Ft)
-        eps = self.head_eps(y).squeeze(-1)
-        T = self.head_t(y).squeeze(-1)
-        return force, eps, T
-
-    def _strain_rate_from_context(self, memory: torch.Tensor) -> torch.Tensor:
-        """前 1500 点的编码器状态汇总成一个应变率，限制在 [EPS_DOT_MIN, EPS_DOT_MAX]。"""
-        pooled = memory.mean(dim=1)
-        unit = torch.sigmoid(self.head_edot(pooled).squeeze(-1))
-        log_min = math.log(float(config.EPS_DOT_MIN))
-        log_max = math.log(float(config.EPS_DOT_MAX))
-        return torch.exp(log_min + unit * (log_max - log_min))
+        indices = torch.arange(self.n_ctx_patches, device=force_ctx.device)
+        steps = (indices + 0.5) * self.patch_size - self.context_len
+        cond = self._patch_conditions(batch, steps)
+        patch_anchor = anchor.expand(-1, self.n_ctx_patches, -1)
+        h_c = self.force_patch_c(
+            torch.stack([force_ctx_rel[:, :, 0], eps, temp], dim=1),
+            torch.cat([patch_anchor[:, :, :1], cond], dim=-1),
+        )
+        h_t = self.force_patch_t(
+            torch.stack([force_ctx_rel[:, :, 1], eps, temp], dim=1),
+            torch.cat([patch_anchor[:, :, 1:], cond], dim=-1),
+        )
+        h_c = self.vib_fusion_c(h_c, self.vib_patch_c(vib_ctx[:, :, :1]))
+        h_t = self.vib_fusion_t(h_t, self.vib_patch_t(vib_ctx[:, :, 1:]))
+        return self.force_encoder(torch.cat([h_c, h_t], dim=-1))
 
     def _compute_anchor(self, batch: dict) -> torch.Tensor:
         force_ctx = batch["force_ctx"]
@@ -272,14 +238,28 @@ class PINN_Transformer_Dual(nn.Module):
         tf_ratio: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         del tf_ratio
-        memory = self._encode_memory(batch)
-        epsilon_dot = self._strain_rate_from_context(memory)
-        # 只用上下文最后一个时刻的 [Fc, Ft]，复制到整个预测段，不读取未来真实力
-        last = batch["force_ctx"][:, -1:, :]          # [B, 1, 2]
-        dec_in = last.expand(-1, self.pred_len, -1)   # [B, pred_len, 2]
         anchor = self._compute_anchor(batch)
-        force_delta, eps_pred, T_pred = self._decode_from_memory(memory, dec_in, batch)
+        memory = self._encode_memory(batch, anchor)
+        last_rel = batch["force_ctx"][:, -1:, :] - anchor
+        steps = (torch.arange(self.n_pred_patches, device=memory.device) + 1) * self.patch_size
+        endpoints = torch.cat([last_rel, anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
+        queries = torch.cat([endpoints, self._patch_conditions(batch, steps)], dim=-1)
+        y = self.norm(self.force_decoder(self.tgt_embed(queries), memory))
+
+        knots = torch.cat([last_rel, self.head_force(y)], dim=1)
+        force_delta = F.interpolate(knots.transpose(1, 2), size=self.pred_len + 1,
+                                    mode="linear", align_corners=True).transpose(1, 2)[:, 1:, :]
         force_pred = anchor + force_delta
+        eps_pred = F.interpolate(self.head_eps(y).transpose(1, 2), size=self.pred_len,
+                                 mode="linear", align_corners=False).squeeze(1)
+        T_pred = F.interpolate(self.head_t(y).transpose(1, 2), size=self.pred_len,
+                               mode="linear", align_corners=False).squeeze(1)
+
+        pooled = torch.cat([memory.mean(dim=1), anchor.squeeze(1)], dim=-1)
+        unit = torch.sigmoid(self.head_edot(pooled).squeeze(-1))
+        log_min = math.log(float(config.EPS_DOT_MIN))
+        log_max = math.log(float(config.EPS_DOT_MAX))
+        epsilon_dot = torch.exp(log_min + unit * (log_max - log_min))
         return force_pred, eps_pred, T_pred, epsilon_dot
 
     @torch.no_grad()

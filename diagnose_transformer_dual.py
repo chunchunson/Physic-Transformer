@@ -2,7 +2,7 @@
 """
 diagnose_transformer_dual.py — 双速率 c/t 双通道模型逻辑 + 训练健康诊断
 
-开训前检查数据划分 / 窗口对齐 / 连续位置编码时间轴 / 无未来力泄露 / c、t 两路振动是否均进入 Encoder 并收到梯度；
+开训前检查数据划分 / 窗口对齐 / 主轴相位时间轴 / 无未来力泄露 / c、t 两路振动是否均进入 Encoder 并收到梯度；
 训练中拦截 NaN、梯度爆炸、物理权重错绑、任一力通道塌缩。
 致命项抛 DiagnosisAbort；警告只记录。
 """
@@ -165,31 +165,32 @@ def check_lambda_schedule() -> List[Check]:
 
 
 def check_pe_timeline(model) -> List[Check]:
-    cl = config.CONTEXT_LEN_FC
-    required_len = cl + config.PRED_LEN_FC
-    pe = model.pos_enc.pe
-    covers_timeline = pe.size(1) >= required_len
+    cl, pl, patch = model.context_len, model.pred_len, model.patch_size
+    divides = patch > 0 and cl % patch == 0 and pl % patch == 0
     out = [
-        _check("no_branch_pe", not hasattr(model, "pos_enc_branch"), "分支应无额外位置编码"),
-        _check("pe_coverage", covers_timeline, f"位置编码长度={pe.size(1)}，需要 {required_len}"),
-        _check("pe_finite", _tensor_finite(pe), "位置编码应全部有限"),
-        _check(
-            "pe_distinct_starts",
-            covers_timeline and not torch.equal(pe[:, cl, :], pe[:, 0, :]),
-            f"解码起点 {cl} 的位置编码应与编码起点 0 不同",
-        ),
+        _check("no_pointwise_pe", not hasattr(model, "pos_enc"), "使用物理相位与相对时间"),
+        _check("patch_divisibility", divides, f"context={cl}, pred={pl}, P={patch}"),
+        _check("spindle_harmonics", model.spindle_harmonics == config.SPINDLE_HARMONICS,
+               f"K={model.spindle_harmonics}"),
     ]
-    expected_shape = (1, config.VIB_RATIO_MODEL, model.src_embed_c.out_features)
-    for name in ("cross_fusion_c", "cross_fusion_t"):
-        pos = getattr(getattr(model, name), "substep_pos", None)
-        out.append(
-            _check(
-                f"{name}_substep_pos",
-                isinstance(pos, torch.nn.Parameter) and pos.requires_grad
-                and tuple(pos.shape) == expected_shape and _tensor_finite(pos),
-                f"{name}.substep_pos 应为形状 {expected_shape} 的有限可训练参数",
-            )
-        )
+    if divides:
+        force = next(model.parameters()).new_zeros(1, cl, 2)
+        probe = {"force_ctx": force, "n_rpm": 1000.0, "fs_fc": config.FORCE_FS_HZ}
+        ctx_steps = (torch.arange(cl // patch, device=force.device) + 0.5) * patch - cl
+        pred_steps = (torch.arange(pl // patch, device=force.device) + 1) * patch
+        ctx = model._phase_time_features(probe, ctx_steps)
+        pred = model._phase_time_features(probe, pred_steps)
+        out.append(_check("phase_time_finite", _tensor_finite(ctx) and _tensor_finite(pred),
+                          "上下文块与预测节点的相位及时间特征均应有限"))
+        out.append(_check("phase_time_distinct_starts",
+                          not torch.allclose(ctx[:, 0, :-1], pred[:, 0, :-1])
+                          and ctx[0, 0, -1].item() < 0 < pred[0, 0, -1].item(),
+                          "编码起点与解码起点的相位不同，时间位于上下文边界两侧"))
+    for name in ("vib_fusion_c", "vib_fusion_t"):
+        fusion = getattr(model, name, None)
+        params = list(fusion.parameters()) if fusion is not None else []
+        ok = bool(params) and all(p.requires_grad and _tensor_finite(p) for p in params)
+        out.append(_check(f"{name}_trainable", ok, f"{name} 参数应有限且可训练"))
     return out
 
 
@@ -199,24 +200,24 @@ def check_model_logic(model, batch: dict) -> List[Check]:
     out: List[Check] = []
     b0 = _to_device(batch)
 
+    required = {"v_f", "n_rpm_norm", "n_rpm"}
+    missing = sorted(required.difference(b0))
+    arch_ok = (model.arch_name == config.MODEL_ARCH and model.patch_size == config.PATCH_SIZE_FC
+               and model.spindle_harmonics == config.SPINDLE_HARMONICS and model.out_force_dim == 2)
+    out.append(_check("condition_channels", arch_ok and not missing,
+                      f"arch={model.arch_name}, P={model.patch_size}, K={model.spindle_harmonics}, "
+                      f"out={model.out_force_dim}, missing={missing}"))
+    if missing:
+        return out
+
     force_pred, eps, T, edot = model(b0, tf_ratio=1.0)
-    shape_ok = force_pred.shape == b0["force_tgt"].shape and edot.shape[0] == force_pred.shape[0]
+    shape_ok = (force_pred.shape == b0["force_tgt"].shape
+                and eps.shape == T.shape == force_pred.shape[:2] and edot.shape == force_pred.shape[:1])
     out.append(
         _check(
             "forward_shape",
             shape_ok,
             f"pred={tuple(force_pred.shape)} edot={tuple(edot.shape)}",
-        )
-    )
-    out.append(
-        _check(
-            "condition_channels",
-            int(model.src_dim) == 6
-            and int(model.tgt_dim) == 5
-            and int(model.out_force_dim) == 2
-            and "v_f" in b0
-            and "n_rpm_norm" in b0,
-            f"src_dim={model.src_dim} tgt_dim={model.tgt_dim} out_force_dim={model.out_force_dim}（c/t 双分支）",
         )
     )
     edot_lo, edot_hi = float(config.EPS_DOT_MIN), float(config.EPS_DOT_MAX)
@@ -237,7 +238,7 @@ def check_model_logic(model, batch: dict) -> List[Check]:
         )
     )
 
-    # 未来 500 点的真实力不进入编码器，也不进入解码器
+    # 预测窗的真实力不进入编码器，也不进入解码器
     mem1 = model._encode_memory(b0)
     b_fut = {k: v.clone() if torch.is_tensor(v) else v for k, v in b0.items()}
     b_fut["force_tgt"] = b_fut["force_tgt"] + 0.5
@@ -273,13 +274,21 @@ def check_model_logic(model, batch: dict) -> List[Check]:
         vib_used = bool((force_pred - fp_vib).abs().max().item() > 1e-6)
         out.append(_check(f"vib_{name}_affects_prediction", vib_used, f"扰动 {name} 会改变力预测"))
 
+    # 以零力上下文固定一转锚点，单独检验原始 RPM 对相位特征的影响。
+    phase_probe = {**b0, "force_ctx": torch.zeros_like(b0["force_ctx"])}
+    fp_ref = model(phase_probe)[0]
+    fp_rpm = model({**phase_probe, "n_rpm": b0["n_rpm"] * 1.1})[0]
+    rpm_diff = (fp_ref - fp_rpm).abs().max().item()
+    out.append(_check("phase_rpm_affects_prediction", rpm_diff > 1e-6,
+                      f"锚点和归一化工况固定，转速改变后预测最大差 {rpm_diff:.3e}"))
+
     r = int(model.vib_ratio)
     out.append(
         _check(
-            "cross_attn_ratio",
+            "patch_vib_ratio",
             r == config.VIB_RATIO_MODEL
             and b0["vib_ctx"].size(1) == b0["force_ctx"].size(1) * r,
-            f"local cross-attn r={r}, vib_len={b0['vib_ctx'].size(1)}",
+            f"每个力块 {model.patch_size} 点对应 {model.patch_size * r} 个振动点，vib_len={b0['vib_ctx'].size(1)}",
         )
     )
 
@@ -336,36 +345,29 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
         return [_check("backward_loss_finite", False, f"loss={loss.item()}")]
 
     loss.backward()
-    substep_names = ("cross_fusion_c.substep_pos", "cross_fusion_t.substep_pos")
-    must = (
-        "src_embed_c.weight",
-        "src_embed_t.weight",
-        "vib_embed_c.weight",
-        "vib_embed_t.weight",
-        *substep_names,
-        "tgt_embed.weight",
-        "head_force.0.weight",
-    )
     named = dict(model.named_parameters())
-    missing = [n for n in must if named.get(n) is None or named[n].grad is None]
-    vc_g = named["vib_embed_c.weight"].grad
-    vt_g = named["vib_embed_t.weight"].grad
-    vc_ok = vc_g is not None and float(vc_g.abs().sum().item()) > 0
-    vt_ok = vt_g is not None and float(vt_g.abs().sum().item()) > 0
-    substep_ok = all(
-        name not in missing and named[name].grad.abs().sum().item() > 0
-        for name in substep_names
-    )
+    required = [
+        "tgt_embed.weight", "head_force.0.weight", "head_force.2.weight",
+    ]
+    for branch in ("c", "t"):
+        required.extend([
+            f"force_patch_{branch}.patch_conv.weight", f"force_patch_{branch}.local_conv.weight",
+            f"force_patch_{branch}.cond_proj.weight", f"vib_patch_{branch}.sample_conv.weight",
+            f"vib_patch_{branch}.patch_conv.weight", f"vib_patch_{branch}.env_proj.weight",
+            f"vib_fusion_{branch}.gate_proj.weight", f"vib_fusion_{branch}.val_proj.weight",
+        ])
+    bad = []
+    for name in required:
+        param = named.get(name)
+        if param is None or param.grad is None or not torch.any(param.grad != 0).item():
+            bad.append(name)
     gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
     gn_f = float(gn.item()) if torch.is_tensor(gn) else float(gn)
     model.zero_grad(set_to_none=True)
     model.train(was_training)
     return [
         _check("backward_loss_finite", True, f"loss={float(loss.item()):.6f} total={ld.get('total')}"),
-        _check("required_grads", not missing, "关键层有梯度" if not missing else f"缺梯度: {missing}"),
-        _check("vib_c_embed_gets_grad", vc_ok, "c 路振动 Vc 嵌入反传非零"),
-        _check("vib_t_embed_gets_grad", vt_ok, "t 路振动 Vt 嵌入反传非零"),
-        _check("substep_pos_gets_grad", substep_ok, "c、t 两路振动子步位置嵌入均应收到非零梯度"),
+        _check("required_grads", not bad, f"权重缺失、无梯度或梯度为零: {bad}" if bad else "各关键层梯度非零"),
         _check("grad_norm_finite", np.isfinite(gn_f), f"||g||={gn_f:.4g}"),
     ]
 

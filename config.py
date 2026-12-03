@@ -62,14 +62,14 @@ alpha_rho = CONSTANTS["hall_petch_parameters"]["alpha_rho"]
 phi_rad = CONSTANTS["derived_constants"]["shear_angle_rad"]
 
 PHYSICS_FORCE_MODEL: str = "micro_turning_res"  # legacy_eq15 用于消融
-# 非测试 steady_2s 数据的探索性拟合值，训练集校准文件优先。
-PHYS_C_S: float = 0.4648
-PHYS_K_P_N_PER_MM: float = 13.509
+# 非测试 steady_2s 拟合值，对应 PHYS_CALIB_EDOT_REF=3162.3；若存在 physics_calibration_train.json，则优先使用。
+PHYS_C_S: float = 0.6746
+PHYS_K_P_N_PER_MM: float = 13.454
 PHYS_CALIB_EDOT_REF: float = 3162.3  # 应变率上下界的几何均值，与模型初始化一致
 
 # ---------------------------------------------------------------------------
 # 双速率窗口（力 10 kHz + 振动原生）
-# 0.15 s 上下文一次预测接下来的 0.05 s。滑窗也是 0.05 s，预测段不重叠。
+# 0.15 s 上下文预测接下来的 0.005 s（50 点）。训练滑窗步长 101 点，推理步长 50 点（不重叠）。
 # ---------------------------------------------------------------------------
 
 DUAL_DATA_DIR = DATASET_DIR / "Processed_dual"
@@ -79,10 +79,18 @@ DUAL_NORM_STATS_JSON = DUAL_DATA_DIR / "normalization_stats_train_dual.json"
 
 FORCE_FS_HZ: float = 10000.0
 CONTEXT_LEN_FC: int = 1500  # 0.15 s
-PRED_LEN_FC: int = 500  # 一次预测接下来的 0.05 s
+PRED_LEN_FC: int = 50  # 0.005 s (5 ms)
 TOTAL_LEN_FC: int = CONTEXT_LEN_FC + PRED_LEN_FC
-TRAIN_SLIDE_STEP_FC: int = 101  # 训练步长约 0.0101 s，预测段重叠
-INFER_STRIDE_FC: int = 500  # 验证和测试同样不重叠
+TRAIN_SLIDE_STEP_FC: int = 101  # 与整转采样点数互素，约 1.05 万个训练窗口
+INFER_STRIDE_FC: int = 50  # 等于预测长度，验证和测试预测块不重叠
+
+MODEL_ARCH: str = "patch_phase_slim"
+PATCH_SIZE_FC: int = 10  # 每块 1 ms（20 个振动点），150 个上下文块、5 个预测节点
+SPINDLE_HARMONICS: int = 4  # 每阶各取 sin 和 cos，共 8 维
+D_MODEL: int = 96  # 每个分支 48 维
+NHEAD: int = 4
+NUM_LAYERS: int = 2
+DIM_FF: int = 192
 
 # 测量列从 1 起数，时间列不算。
 # 力第 1 列 Ft=Fx，第 3 列 Fc=Fz；振动第 1 列 Vc=vib_x，第 3 列 Vt=vib_z。
@@ -114,8 +122,8 @@ WEIGHT_DECAY: float = 1e-4
 EARLY_STOPPING_PATIENCE: int = 15
 EARLY_STOPPING_MIN_DELTA: float = 1e-6
 VARIANCE_PENALTY_WEIGHT: float = 0.15
-LOSS_WEIGHT_FC: float = 1.0
-LOSS_WEIGHT_FT: float = 3.0
+LOSS_WEIGHT_FC: float = 0.5
+LOSS_WEIGHT_FT: float = 0.5
 
 # ---------------------------------------------------------------------------
 # 训练循环读取的超参。窗口长度用上面的 CONTEXT_LEN_FC 等常量。
@@ -123,6 +131,13 @@ LOSS_WEIGHT_FT: float = 3.0
 
 HYPERPARAMS = {
     "training_mode": "physics_guided",
+    "model_arch": MODEL_ARCH,
+    "patch_size_fc": PATCH_SIZE_FC,
+    "spindle_harmonics": SPINDLE_HARMONICS,
+    "d_model": D_MODEL,
+    "nhead": NHEAD,
+    "num_layers": NUM_LAYERS,
+    "dim_ff": DIM_FF,
     "physics_force_model": PHYSICS_FORCE_MODEL,
     "lambda_data": 1.0,
     "lambda_temp_ref_coeff": 1.0,
@@ -328,6 +343,7 @@ def print_config_dual() -> None:
     print(
         f"mode={hp['training_mode']} | run={get_run_name()} | "
         f"window={CONTEXT_LEN_FC}->{PRED_LEN_FC} slide={TRAIN_SLIDE_STEP_FC} | "
+        f"arch={MODEL_ARCH} patch={PATCH_SIZE_FC} harmonics={SPINDLE_HARMONICS} d_model={D_MODEL} | "
         f"batch={hp['batch_size']} epochs={hp['max_epochs']} lr={hp['lr']}"
     )
     if hp["training_mode"] == "physics_guided":

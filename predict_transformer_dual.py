@@ -91,17 +91,35 @@ class DualPredictor:
                 f"checkpoint 缺少或不匹配 dual.decoder_mode='residual_1rev_anchor'（收到 {decoder_mode!r}），"
                 "疑似旧版非残差模型权重，请用当前残差锚点模型重新训练后再预测"
             )
-        sd = ckpt["model_state_dict"]
-        required = ("src_embed_c.weight", "src_embed_t.weight", "head_force.2.weight")
+        expected_meta = {
+            "arch": config.MODEL_ARCH,
+            "pred_len": config.PRED_LEN_FC,
+            "patch_size_fc": config.PATCH_SIZE_FC,
+            "spindle_harmonics": config.SPINDLE_HARMONICS,
+            "d_model": config.D_MODEL,
+        }
+        for key, expected in expected_meta.items():
+            if dual_meta.get(key) != expected:
+                raise ValueError(f"checkpoint dual.{key}={dual_meta.get(key)!r}，期望 {expected!r}")
+        sd = ckpt.get("model_state_dict")
+        if not isinstance(sd, dict):
+            raise ValueError("checkpoint 缺少 model_state_dict 权重字典")
+        required = (
+            "force_patch_c.patch_conv.weight", "force_patch_t.patch_conv.weight",
+            "vib_patch_c.env_proj.weight", "vib_patch_t.env_proj.weight",
+            "vib_fusion_c.gate_proj.weight", "vib_fusion_t.gate_proj.weight",
+            "head_force.2.weight",
+        )
         missing = [k for k in required if k not in sd]
         if missing:
             raise ValueError(
-                f"checkpoint 缺少双通道 c/t 权重 {missing}，疑似旧版单通道模型，需重新训练"
+                f"checkpoint 缺少 {config.MODEL_ARCH} 权重 {missing}"
             )
-        if int(sd["src_embed_c.weight"].shape[1]) != 6 or int(sd["head_force.2.weight"].shape[0]) != 2:
+        head_shape = tuple(sd["head_force.2.weight"].shape)
+        expected_shape = (2, config.D_MODEL // 2)
+        if head_shape != expected_shape:
             raise ValueError(
-                f"checkpoint 维度不匹配：src_c={tuple(sd['src_embed_c.weight'].shape)}, "
-                f"head_force={tuple(sd['head_force.2.weight'].shape)}"
+                f"checkpoint head_force.2.weight 维度为 {head_shape}，期望 {expected_shape}"
             )
         return PINN_Transformer_Dual().to(self.device)
 
@@ -109,12 +127,14 @@ class DualPredictor:
         ckpt = self._read_ckpt()
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.model.eval()
+        dual_meta = ckpt["dual"]
         self.ckpt_meta = {
             "epoch": ckpt.get("epoch"),
             "val_loss_data": ckpt.get("val_loss_data", ckpt.get("val_loss")),
             "training_mode": ckpt.get("training_mode"),
             "select_from_epoch": ckpt.get("select_from_epoch"),
-            "decoder_mode": (ckpt.get("dual") or {}).get("decoder_mode"),
+            "decoder_mode": dual_meta.get("decoder_mode"),
+            "arch": dual_meta.get("arch"),
         }
         if "scaler" in ckpt:
             self.scaler = FeatureScaler.from_dict(ckpt["scaler"])
