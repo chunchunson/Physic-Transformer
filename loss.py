@@ -3,7 +3,7 @@ loss.py — PINN-Transformer 双通道 (Fc, Ft) 四项损失函数
 
 实现：
   L_data:    双通道数据残差项（Fc / Ft 归一化空间 MSE + 可选分通道方差惩罚）
-  L_physics: 物理约束项（预测合力幅值 √(Fc²+Ft²) 与论文 Eq.15 剪切面内力 F_i 一致）
+  L_physics: 物理约束项（预测合力幅值与微车削合力对齐，可切换至 Eq.15）
   L_strain:  应变约束项（Oxley 参考应变）
   L_temp:    温度约束项（范围 + 参考温度）
 
@@ -109,7 +109,7 @@ def L_data(force_pred, force_true, loss_mask=None, add_variance_penalty=False):
 
 
 # ============================================================================
-# L_physics：物理约束项（合成力幅值 √(Fc²+Ft²) 与 Eq.15 剪切面内力 F_i 一致）
+# L_physics：物理约束项（合成力幅值 √(Fc²+Ft²) 与物理目标 F_i 一致）
 # ============================================================================
 
 def L_physics(
@@ -122,10 +122,12 @@ def L_physics(
     loss_mask=None,
     force_min=None,
     force_max=None,
+    n_rpm=None,
+    v_f_mm_min=None,
 ):
     """
     L_physics：将双通道预测力 (Fc, Ft) 可微反归一化回牛顿力，
-    计算预测合力幅值 √(Fc² + Ft²)，与论文 Eq.15 剪切面内力 F_i 在无量纲跨度下求 MSE。
+    计算预测合力幅值 √(Fc² + Ft²)，与物理目标 F_i 在无量纲跨度下求 MSE。
     不做 [-1.5, 1.5] 硬截断，保留 6–7 μm 外延梯度。
     """
     del dt
@@ -143,6 +145,14 @@ def L_physics(
     alpha_p_b = _normalize_alpha_p_batch(
         alpha_p_um, batch_size, force_pred.device, force_pred.dtype
     )
+    model = config.HYPERPARAMS.get("physics_force_model", "legacy_eq15")
+    if model == "micro_turning_res":
+        if n_rpm is None or v_f_mm_min is None:
+            raise ValueError("micro_turning_res requires n_rpm and v_f_mm_min")
+        n_rpm_b = _normalize_alpha_p_batch(n_rpm, batch_size, force_pred.device, force_pred.dtype)
+        vf_b = _normalize_alpha_p_batch(v_f_mm_min, batch_size, force_pred.device, force_pred.dtype)
+    elif model != "legacy_eq15":
+        raise ValueError(f"Unknown physics_force_model: {model!r}")
     if force_pred.dim() == 3 and epsilon.dim() == T.dim() == epsilon_dot.dim() == 2:
         valid = _valid_windows(loss_mask)
         mask = loss_mask[valid] if valid is not None else None
@@ -152,6 +162,9 @@ def L_physics(
             T_raw = T_raw[valid]
             epsilon_dot = epsilon_dot[valid]
             alpha_p_b = alpha_p_b[valid]
+            if model == "micro_turning_res":
+                n_rpm_b = n_rpm_b[valid]
+                vf_b = vf_b[valid]
         force_pred = _window_mean(force_pred, mask)
         epsilon = _window_mean(epsilon, mask)
         T_raw = _window_mean(T_raw, mask)
@@ -161,7 +174,11 @@ def L_physics(
     sigma_ah = formulas.formula_2_sigma_ah(epsilon, epsilon_dot, T_raw)
     sigma_ath = formulas.formula_3_sigma_ath(T_raw)
     sigma_d = formulas.formula_4_sigma_d(epsilon_dot)
-    F_i = formulas.formula_1_complete(alpha_p_b, sigma_ah, sigma_ath, sigma_d)
+    if model == "micro_turning_res":
+        feed = formulas.feed_um_from_params(n_rpm_b, vf_b)
+        F_i = formulas.formula_1_micro_turning_res(alpha_p_b, feed, sigma_ah, sigma_ath, sigma_d)
+    else:
+        F_i = formulas.formula_1_complete(alpha_p_b, sigma_ah, sigma_ath, sigma_d)
 
     lo_fc, hi_fc, lo_ft, hi_ft = _resolve_force_bounds(force_min, force_max)
     span_fc = max(hi_fc - lo_fc, 1e-12)
@@ -259,6 +276,8 @@ def L_total(
     epsilon_pred_norm=None,
     epsilon_dot=None,
     T_ref_K=None,
+    n_rpm=None,
+    v_f_mm_min=None,
 ):
     """L_total = λ₁·L_data + λ₂·L_physics + λ₃·L_strain + λ₄·L_temp。"""
     lambdas = config.get_lambdas(epoch=epoch)
@@ -285,6 +304,8 @@ def L_total(
             loss_mask=loss_mask,
             force_min=force_min,
             force_max=force_max,
+            n_rpm=n_rpm,
+            v_f_mm_min=v_f_mm_min,
         )
     else:
         loss_physics = torch.tensor(0.0, device=force_pred.device)
@@ -354,6 +375,8 @@ def test_loss_functions():
         epsilon_pred_norm=eps_unit,
         epsilon_dot=edot,
         T_ref_K=torch.full((batch_size,), 700.0),
+        n_rpm=torch.full((batch_size,), 1000.0),
+        v_f_mm_min=torch.full((batch_size,), 2.0),
     )
     print(f"L_total = {loss_total.item():.6f} | {losses_dict}")
     assert torch.isfinite(loss_total), "损失包含 NaN/Inf!"

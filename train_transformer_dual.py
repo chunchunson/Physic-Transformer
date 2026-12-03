@@ -81,6 +81,8 @@ def _compute_loss(
         T_pred=T_unit,
         force_true=batch["force_tgt"],
         alpha_p_um=batch["alpha_p_um"].squeeze(-1),
+        n_rpm=batch["n_rpm"].squeeze(-1),
+        v_f_mm_min=batch["v_f_mm_min"].squeeze(-1),
         loss_mask=None,
         dt=_batch_dt(batch),
         use_variance_penalty=config.HYPERPARAMS.get("use_variance_penalty", False),

@@ -409,6 +409,54 @@ def formula_1_complete(alpha_p_um, sigma_ah, sigma_ath, sigma_d):
     return coeff * stress_sum
 
 
+def feed_um_from_params(n_rpm, v_f_mm_min):
+    """每转进给量 f（μm/rev）。"""
+    rpm = n_rpm.clamp_min(1e-6) if torch.is_tensor(n_rpm) else max(n_rpm, 1e-6)
+    return 1000.0 * v_f_mm_min / rpm
+
+
+def tool_contact_arc_mm(alpha_p_um):
+    """刀尖接触长度 Le（mm），切深输入为 μm。"""
+    ap_mm = alpha_p_um * 1e-3
+    r_e_mm = config.r_e_m * 1000.0
+    inside = 2.0 * r_e_mm * ap_mm - ap_mm ** 2
+    if torch.is_tensor(inside):
+        return torch.sqrt(inside.clamp_min(1e-12))
+    return math.sqrt(max(inside, 1e-12))
+
+
+def stress_sum_total(sigma_ah, sigma_ath, sigma_d):
+    """与 Eq. 15 相同的体积分数加权总应力（MPa）。"""
+    weight = config.f_alpha * config.k_alpha + config.f_beta * config.k_beta
+    return weight * sigma_ah + sigma_ath + sigma_d
+
+
+def _broadcast_geometry(geometry, stress_or_force):
+    """每窗几何量 [B] 与逐时刻应力或力 [B,W] 对齐。"""
+    if torch.is_tensor(geometry) and geometry.ndim == 1 and getattr(stress_or_force, "ndim", 0) == 2:
+        return geometry.unsqueeze(-1)
+    return geometry
+
+
+def formula_1_turning_shear(alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_d):
+    """车削剪切力（N）。每转进给 f 取代原式的 alpha_t = ap。"""
+    le = tool_contact_arc_mm(alpha_p_um)
+    geometry = 2.0 * (feed_um * 1e-3) * le / (math.sqrt(3.0) * math.sin(config.phi_rad))
+    stress = stress_sum_total(sigma_ah, sigma_ath, sigma_d)
+    return _broadcast_geometry(geometry, stress) * stress
+
+
+def formula_1_micro_turning_res(alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_d, c_s=None, k_p=None):
+    """微车削合力（N）。c_s ≈ 0.5 表示刀尖单侧参与切削，k_p·Le 为刃口犁削力（Albrecht）。"""
+    if c_s is None or k_p is None:
+        calibration = config.get_physics_calibration()
+        c_s = calibration["c_s"] if c_s is None else c_s
+        k_p = calibration["k_p"] if k_p is None else k_p
+    shear = formula_1_turning_shear(alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_d)
+    le = _broadcast_geometry(tool_contact_arc_mm(alpha_p_um), shear)
+    return c_s * shear + k_p * le
+
+
 def resultant_force(fc: torch.Tensor, ft: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """正交切削分力 (Fc, Ft) 的合成力幅值 √(Fc² + Ft²)，用于与 Eq.(15) 剪切面内力 F_i 对齐。"""
     return torch.sqrt(fc * fc + ft * ft + eps)

@@ -320,6 +320,8 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
         T_pred=T_u,
         force_true=b0["force_tgt"],
         alpha_p_um=b0["alpha_p_um"].squeeze(-1),
+        n_rpm=b0["n_rpm"].squeeze(-1),
+        v_f_mm_min=b0["v_f_mm_min"].squeeze(-1),
         loss_mask=None,
         dt=dt_val,
         use_variance_penalty=config.HYPERPARAMS.get("use_variance_penalty", False),

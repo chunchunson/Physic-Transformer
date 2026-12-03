@@ -95,9 +95,9 @@ c/t 各路振动   [B, 3000, 1] = Vc 或 Vt
 `loss.py` 的总损失为 `L = L_data + λ_physics·L_physics + λ_strain·L_strain + λ_temp·L_temp`。
 
 - `L_data` 为归一化 Fc/Ft 的 MSE，加上权重为 0.15 的分通道方差惩罚。惩罚取两路预测与真值方差差值的平方再平均。`data_fc`、`data_ft` 分别记录两路 MSE。
-- `L_physics` 采用 P1 合力约束。将预测 Fc/Ft 分别反归一化为 N，取 `sqrt(Fc^2 + Ft^2 + 1e-12)`，与 `formula_1_complete` 给出的 Eq. 15 剪切面内部剪切力 F_i 对齐。残差按两路力归一化跨度的合成尺度无量纲化后求 MSE，无 `[-1.5, 1.5]` 硬截断。
+- `L_physics` 约束预测窗均值的合力幅值 `sqrt(Fc^2 + Ft^2 + 1e-12)`（N）。`physics_force_model` 默认取 `micro_turning_res`，目标为 `F_phys = c_s*F_shear + k_p*Le`。剪切项用每转进给 f 代替原式的 α_t = ap，`k_p*Le` 为刃口犁削力。残差按两路力跨度的合成尺度归一化后求 MSE。消融时取 `legacy_eq15`，目标切回原 Eq. 15。
 - `L_strain` 约束预测窗内的平均应变接近 Oxley 参考应变（公式 6，`eps_ref = 1`）。
-- `L_temp` 包含温度范围项及每窗参考温度项。`T_ref_K` 由过去 0.15 s 的 Fc 均值（N）、切深和每转进给 `f = 1000 * v_f / n_rpm`（μm/rev，`v_f` 为 mm/min）计算，限在 `[T_MIN, T_MAX]`。下界为室温，上界 `T_MAX = 1200 K`。
+- `L_temp` 包含温度范围项及每窗参考温度项。`T_ref_K` 由过去 0.15 s 的 Fc 均值（N）、切深和每转进给 `f = 1000 * v_f / n_rpm`（μm/rev，`v_f` 为 mm/min）计算，限在 `[T_MIN, T_MAX]`。下界为室温，上界 `T_MAX = 1200 K`。考虑微车削低佩克莱数下的热传导，热量分配系数由宏观默认值 0.8 调为 `HEAT_TO_CHIP = 0.25`，避免小进给工况在 1200 K 上限饱和，仍为可调常数。
 
 `config.py` 从 `Dataset/PINN_constants.json` 读取材料与几何常数。F_i 由含刃口半径（500 μm）的几何因子乘以公式 2、3、4 的组合应力计算。公式 9 用 `d_um = 10`，公式 3 的晶界项用 `d_m = 1e-5` m。
 
@@ -110,6 +110,7 @@ python process_dualrate.py
 python data_loader_dual.py --smoke
 python diagnose_transformer_dual.py
 
+python calibrate_physics.py
 python train_transformer_dual.py --training-mode data_driven
 python train_transformer_dual.py --training-mode physics_guided
 

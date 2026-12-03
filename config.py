@@ -3,6 +3,8 @@ config.py — 物理常数、双速率窗口与训练超参
 """
 
 import json
+import math
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -59,12 +61,19 @@ alpha_g = CONSTANTS["hall_petch_parameters"]["alpha_g"]
 alpha_rho = CONSTANTS["hall_petch_parameters"]["alpha_rho"]
 phi_rad = CONSTANTS["derived_constants"]["shear_angle_rad"]
 
+PHYSICS_FORCE_MODEL: str = "micro_turning_res"  # legacy_eq15 用于消融
+# 非测试 steady_2s 数据的探索性拟合值，训练集校准文件优先。
+PHYS_C_S: float = 0.4648
+PHYS_K_P_N_PER_MM: float = 13.509
+PHYS_CALIB_EDOT_REF: float = 3162.3  # 应变率上下界的几何均值，与模型初始化一致
+
 # ---------------------------------------------------------------------------
 # 双速率窗口（力 10 kHz + 振动原生）
 # 0.15 s 上下文一次预测接下来的 0.05 s。滑窗也是 0.05 s，预测段不重叠。
 # ---------------------------------------------------------------------------
 
 DUAL_DATA_DIR = DATASET_DIR / "Processed_dual"
+PHYSICS_CALIBRATION_JSON = DUAL_DATA_DIR / "physics_calibration_train.json"
 DUAL_SPLIT_JSON = DUAL_DATA_DIR / "split_dual.json"
 DUAL_NORM_STATS_JSON = DUAL_DATA_DIR / "normalization_stats_train_dual.json"
 
@@ -114,6 +123,7 @@ LOSS_WEIGHT_FT: float = 3.0
 
 HYPERPARAMS = {
     "training_mode": "physics_guided",
+    "physics_force_model": PHYSICS_FORCE_MODEL,
     "lambda_data": 1.0,
     "lambda_temp_ref_coeff": 1.0,
     "lambda_physics": LAMBDA_PHYSICS,
@@ -160,13 +170,30 @@ EPS_MAX = 2.5
 T_REF_K = 700.0
 LAMBDA_TEMP_REF_COEFF = 1.0
 
-# 温度参考。进给量按 μm；热量分配没有实测，只作可调常数。
-HEAT_TO_CHIP: float = 0.8
+# 温度参考，进给量按 μm。微车削（未切削厚度 h ≈ 0.67–2.5 μm，低佩克莱数）下，宏观默认值 0.8 使过半工况在 T_MAX=1200 K 饱和；取 0.25 时 T_ref_K 约为 431–844 K，处于合理范围且未饱和，仍为可调常数。
+HEAT_TO_CHIP: float = 0.25
 TC4_RHO_KG_M3: float = 4430.0
 TC4_CP_J_KG_K: float = 526.0
 # 网络给出的应变率限制。10e5 = 1e6 s^-1。
 EPS_DOT_MIN: float = 10.0
 EPS_DOT_MAX: float = 1.0e6
+
+
+@lru_cache(maxsize=1)
+def get_physics_calibration() -> dict:
+    """读取训练集校准的剪切系数和犁削系数（N/mm）。"""
+    path = PHYSICS_CALIBRATION_JSON
+    if not path.exists():
+        return {"c_s": PHYS_C_S, "k_p": PHYS_K_P_N_PER_MM, "source": "config_default"}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        c_s, k_p = data["c_s"], data["k_p_n_per_mm"]
+        for value in (c_s, k_p):
+            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                raise ValueError("coefficients must be finite non-negative numbers")
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        raise ValueError(f"Invalid physics calibration in {path} (c_s, k_p_n_per_mm): {exc}") from exc
+    return {"c_s": c_s, "k_p": k_p, "source": str(path)}
 
 
 def eps_span() -> float:
