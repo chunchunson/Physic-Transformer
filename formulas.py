@@ -425,6 +425,22 @@ def tool_contact_arc_mm(alpha_p_um):
     return math.sqrt(max(inside, 1e-12))
 
 
+def kinematic_strain_rate(n_rpm, alpha_p_um):
+    """剪切区运动学应变率（s⁻¹）。"""
+    if torch.is_tensor(n_rpm) or torch.is_tensor(alpha_p_um):
+        ref = n_rpm if torch.is_tensor(n_rpm) else alpha_p_um
+        dtype = ref.dtype if ref.is_floating_point() else torch.float32
+        rpm = torch.as_tensor(n_rpm, device=ref.device, dtype=dtype).clamp_min(1e-6)
+        alpha_p_um = torch.as_tensor(alpha_p_um, device=ref.device, dtype=dtype)
+    else:
+        rpm = max(float(n_rpm), 1e-6)
+
+    vc_mm_s = math.pi * config.workpiece_diameter_mm * rpm / 60.0
+    vs_mm_s = vc_mm_s * math.cos(config.alpha_0_rad) / math.cos(config.phi_rad - config.alpha_0_rad)
+    le_mm = tool_contact_arc_mm(alpha_p_um)
+    return vs_mm_s / (math.sqrt(3.0) * le_mm)
+
+
 def stress_sum_total(sigma_ah, sigma_ath, sigma_d):
     """与 Eq. 15 相同的体积分数加权总应力（MPa）。"""
     weight = config.f_alpha * config.k_alpha + config.f_beta * config.k_beta
@@ -455,6 +471,86 @@ def formula_1_micro_turning_res(alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_
     shear = formula_1_turning_shear(alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_d)
     le = _broadcast_geometry(tool_contact_arc_mm(alpha_p_um), shear)
     return c_s * shear + k_p * le
+
+
+def formula_1_micro_turning_dual(
+    alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_d, *,
+    c_s_fc=None, k_p_fc=None, c_s_ft=None, k_p_ft=None, calibration=None,
+):
+    """微车削主切削力和推力（N）。"""
+    if any(coefficient is None for coefficient in (c_s_fc, k_p_fc, c_s_ft, k_p_ft)):
+        calibration = calibration or config.get_dual_physics_calibration()
+        c_s_fc = calibration["c_s_fc"] if c_s_fc is None else c_s_fc
+        k_p_fc = calibration["k_p_fc"] if k_p_fc is None else k_p_fc
+        c_s_ft = calibration["c_s_ft"] if c_s_ft is None else c_s_ft
+        k_p_ft = calibration["k_p_ft"] if k_p_ft is None else k_p_ft
+    shear = formula_1_turning_shear(alpha_p_um, feed_um, sigma_ah, sigma_ath, sigma_d)
+    le = _broadcast_geometry(tool_contact_arc_mm(alpha_p_um), shear)
+    return c_s_fc * shear + k_p_fc * le, c_s_ft * shear + k_p_ft * le
+
+
+def solve_process_refs(
+    alpha_p_um: float, n_rpm: float, v_f_mm_min: float, *,
+    calibration: dict | None = None, tol: float = 1e-6, max_iter: int = 80,
+) -> dict:
+    """仅用工艺参数和校准系数求解应变、温度及力参考值。"""
+    for name, value in (("alpha_p_um", alpha_p_um), ("n_rpm", n_rpm), ("v_f_mm_min", v_f_mm_min)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+
+    alpha_p_um = float(alpha_p_um)
+    eps_ref = formula_6_epsilon_ref()
+    edot_kin = float(kinematic_strain_rate(float(n_rpm), alpha_p_um))
+    feed_um = float(feed_um_from_params(float(n_rpm), float(v_f_mm_min)))
+    t_lo, t_hi = float(config.T_MIN), float(config.T_MAX)
+    calibration = calibration or config.get_dual_physics_calibration()
+
+    with torch.no_grad():
+        eps = torch.tensor(eps_ref, dtype=torch.float64)
+        edot = torch.tensor(edot_kin, dtype=torch.float64)
+        sigma_d = formula_4_sigma_d(edot)
+
+        def forces_at(t_k: float) -> tuple[float, float]:
+            temp = torch.tensor(t_k, dtype=torch.float64)
+            fc, ft = formula_1_micro_turning_dual(
+                alpha_p_um, feed_um, formula_2_sigma_ah(eps, edot, temp),
+                formula_3_sigma_ath(temp), sigma_d, calibration=calibration,
+            )
+            return float(fc), float(ft)
+
+        def t_map(t_k: float) -> float:
+            fc, _ = forces_at(t_k)
+            return min(t_hi, max(t_lo, window_temperature_k(feed_um, alpha_p_um, fc)))
+
+        if t_lo == t_map(t_lo):
+            t_ref = t_lo
+        elif t_hi == t_map(t_hi):
+            t_ref = t_hi
+        else:
+            lo, hi = t_lo, t_hi
+            for _ in range(max_iter):
+                mid = 0.5 * (lo + hi)
+                g_mid = mid - t_map(mid)
+                if hi - lo <= tol or abs(g_mid) <= tol:
+                    break
+                if g_mid < 0:
+                    lo = mid
+                else:
+                    hi = mid
+            t_ref = 0.5 * (lo + hi)
+
+        fc_mech_n, ft_mech_n = forces_at(t_ref)
+        residual_k = abs(t_ref - t_map(t_ref))
+
+    return {
+        "eps_ref": float(eps_ref),
+        "T_ref_K": float(t_ref),
+        "edot_kin": float(edot_kin),
+        "Fc_mech_N": float(fc_mech_n),
+        "Ft_mech_N": float(ft_mech_n),
+        "residual_K": float(residual_k),
+        "temp_saturated": t_ref <= t_lo + 1e-6 or t_ref >= t_hi - 1e-6,
+    }
 
 
 def resultant_force(fc: torch.Tensor, ft: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:

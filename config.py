@@ -16,6 +16,8 @@ BASE_DIR = Path(__file__).parent
 DATASET_DIR = BASE_DIR / "Dataset"
 DATA_PROCESSED_DIR = DATASET_DIR / "Processed_dual"
 CONSTANTS_FILE = DATASET_DIR / "PINN_constants.json"
+if not CONSTANTS_FILE.exists():
+    CONSTANTS_FILE = BASE_DIR / "PINN_constants.json"
 CUTTING_PARAMS_FILE = DATASET_DIR / "cutting_parameters.csv"
 
 # ---------------------------------------------------------------------------
@@ -38,6 +40,9 @@ b_m = CONSTANTS["material_constants"]["b_m"]
 
 alpha_0_rad = CONSTANTS["geometric_constants"]["alpha_0_rad"]
 r_e_m = CONSTANTS["geometric_constants"]["r_e_m"]
+_geo = CONSTANTS.get("geometric_constants", {})
+workpiece_diameter_m = float(_geo.get("workpiece_diameter_m", 0.0029))
+workpiece_diameter_mm = float(_geo.get("workpiece_diameter_mm", workpiece_diameter_m * 1000.0))
 
 f_alpha = CONSTANTS["volume_fractions"]["f_alpha"]
 f_beta = CONSTANTS["volume_fractions"]["f_beta"]
@@ -61,11 +66,15 @@ alpha_g = CONSTANTS["hall_petch_parameters"]["alpha_g"]
 alpha_rho = CONSTANTS["hall_petch_parameters"]["alpha_rho"]
 phi_rad = CONSTANTS["derived_constants"]["shear_angle_rad"]
 
-PHYSICS_FORCE_MODEL: str = "micro_turning_res"  # legacy_eq15 用于消融
+PHYSICS_FORCE_MODEL: str = "micro_turning_dual"  # legacy_eq15 用于消融
 # 非测试 steady_2s 拟合值，对应 PHYS_CALIB_EDOT_REF=3162.3；若存在 physics_calibration_train.json，则优先使用。
 PHYS_C_S: float = 0.6746
 PHYS_K_P_N_PER_MM: float = 13.454
 PHYS_CALIB_EDOT_REF: float = 3162.3  # 应变率上下界的几何均值，与模型初始化一致
+PHYS_C_S_FC: float = 0.27064
+PHYS_K_P_FC_N_PER_MM: float = 5.27725
+PHYS_C_S_FT: float = 0.78040
+PHYS_K_P_FT_N_PER_MM: float = 11.88109
 
 # ---------------------------------------------------------------------------
 # 双速率窗口（力 10 kHz + 振动原生）
@@ -129,8 +138,39 @@ LOSS_WEIGHT_FT: float = 0.5
 # 训练循环读取的超参。窗口长度用上面的 CONTEXT_LEN_FC 等常量。
 # ---------------------------------------------------------------------------
 
+DUAL_SCHEMA_VERSION: int = 2
+FORCE_MASK_P: float = 0.15
+ABLATION_SPECS: dict[str, dict] = {
+    "m0": {
+        "ablation_mode": "m0", "training_mode": "data_driven",
+        "pe_kind": "sinusoidal", "anchor_kind": "window_mean", "force_in_channels": 1,
+        "use_phys_ctx": False, "use_phys_heads": False, "use_phys_loss": False,
+        "use_prior_discrepancy": False, "cold_anchor_kind": "zero",
+    },
+    "m1": {
+        "ablation_mode": "m1", "training_mode": "data_driven",
+        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 1,
+        "use_phys_ctx": False, "use_phys_heads": False, "use_phys_loss": False,
+        "use_prior_discrepancy": False, "cold_anchor_kind": "zero",
+    },
+    "m2": {
+        "ablation_mode": "m2", "training_mode": "physics_guided",
+        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 3,
+        "use_phys_ctx": True, "use_phys_heads": True, "use_phys_loss": True,
+        "use_prior_discrepancy": False, "cold_anchor_kind": "zero",
+    },
+    "m3": {
+        "ablation_mode": "m3", "training_mode": "physics_guided",
+        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 3,
+        "use_phys_ctx": True, "use_phys_heads": True, "use_phys_loss": True,
+        "use_prior_discrepancy": True, "cold_anchor_kind": "physics_prior",
+    },
+}
+
 HYPERPARAMS = {
     "training_mode": "physics_guided",
+    "ablation_mode": "m3",
+    "force_mask_p": FORCE_MASK_P,
     "model_arch": MODEL_ARCH,
     "patch_size_fc": PATCH_SIZE_FC,
     "spindle_harmonics": SPINDLE_HARMONICS,
@@ -211,6 +251,18 @@ def get_physics_calibration() -> dict:
     return {"c_s": c_s, "k_p": k_p, "source": str(path)}
 
 
+def get_dual_physics_calibration() -> dict:
+    return {
+        "c_s_fc": PHYS_C_S_FC,
+        "k_p_fc": PHYS_K_P_FC_N_PER_MM,
+        "c_s_ft": PHYS_C_S_FT,
+        "k_p_ft": PHYS_K_P_FT_N_PER_MM,
+        "workpiece_diameter_mm": workpiece_diameter_mm,
+        "source": "config_default_dual_v1",
+        "schema": "dual_v1",
+    }
+
+
 def eps_span() -> float:
     return float(EPS_MAX - EPS_MIN)
 
@@ -248,9 +300,9 @@ def temp_unit_from_phys(T_abs):
 
 
 def get_lambdas(epoch: int) -> dict:
-    """物理损失权重。固定值，不随 epoch 变化；data_driven 时三项全程为 0。"""
+    """物理损失权重。固定值，不随 epoch 变化；禁用物理损失时三项全程为 0。"""
     del epoch
-    if HYPERPARAMS.get("training_mode", "physics_guided") == "data_driven":
+    if not get_ablation_spec()["use_phys_loss"]:
         return {
             "lambda_data": 1.0,
             "lambda_physics": 0.0,
@@ -277,10 +329,39 @@ def training_mode() -> str:
     return str(HYPERPARAMS.get("training_mode", "physics_guided"))
 
 
+def ablation_mode() -> str:
+    return str(HYPERPARAMS.get("ablation_mode", "m3")).lower()
+
+
+def resolve_ablation_mode(
+    training_mode: str | None = None, ablation_mode: str | None = None
+) -> str:
+    if training_mode is not None and ablation_mode is not None:
+        raise ValueError("不能同时指定 training_mode 和 ablation_mode")
+    mode = ablation_mode if ablation_mode is not None else training_mode
+    if mode is None:
+        return str(HYPERPARAMS.get("ablation_mode", "m3")).lower()
+    mode = mode.lower()
+    mode = {"data_driven": "m0", "physics_guided": "m3"}.get(mode, mode)
+    if mode not in ABLATION_SPECS:
+        raise ValueError(f"未知的 ablation_mode: {mode}")
+    return mode
+
+
+def get_ablation_spec(mode: str | None = None) -> dict:
+    return dict(ABLATION_SPECS[resolve_ablation_mode(ablation_mode=mode)])
+
+
+def set_ablation_mode(mode: str) -> None:
+    am = resolve_ablation_mode(ablation_mode=mode)
+    HYPERPARAMS["ablation_mode"] = am
+    HYPERPARAMS["training_mode"] = ABLATION_SPECS[am]["training_mode"]
+
+
 def set_training_mode(mode: str) -> None:
     if mode not in ("data_driven", "physics_guided"):
         raise ValueError(f"training_mode 须为 data_driven 或 physics_guided，收到: {mode}")
-    HYPERPARAMS["training_mode"] = mode
+    set_ablation_mode("m0" if mode == "data_driven" else "m3")
 
 
 def get_selection_metric(mode: str | None = None) -> str:
@@ -298,18 +379,22 @@ def get_early_stopping_metric(mode: str | None = None) -> str:
 
 
 def _physics_run_tag(mode: str) -> str:
-    if mode != "physics_guided":
+    if not get_ablation_spec(mode)["use_phys_loss"]:
         return ""
     text = f"{LAMBDA_PHYSICS:g}".replace(".", "p")
     return f"_lp{text}"
 
 
+def _mask_run_tag() -> str:
+    p = float(HYPERPARAMS.get("force_mask_p", FORCE_MASK_P))
+    return f'_mask{f"{p:g}".replace(".", "p")}' if p > 0 else ""
+
+
 def get_run_name(mode: str | None = None) -> str:
-    m = mode or training_mode()
+    am = resolve_ablation_mode(ablation_mode=mode) if mode is not None else ablation_mode()
     return (
-        f"transformer_dual_{m}_c{CONTEXT_LEN_FC}"
-        f"p{PRED_LEN_FC}_r{VIB_RATIO_MODEL}_ss{SS_FINAL_RATIO}"
-        f"{_physics_run_tag(m)}"
+        f"transformer_dual_v2_{am}_c{CONTEXT_LEN_FC}p{PRED_LEN_FC}_r{VIB_RATIO_MODEL}"
+        f"{_mask_run_tag()}{_physics_run_tag(am)}"
     )
 
 
@@ -328,25 +413,32 @@ def get_figures_dir(base_dir: Path | None = None) -> Path:
     return root / "results" / "figures_data" / get_run_name()
 
 
-def get_evaluation_report_path(base_dir: Path | None = None) -> Path:
+def get_evaluation_report_path(
+    base_dir: Path | None = None, mode: str | None = None, infer_mode: str = "tf"
+) -> Path:
     root = Path(base_dir) if base_dir is not None else BASE_DIR
-    mode = training_mode()
+    am = resolve_ablation_mode(ablation_mode=mode) if mode is not None else ablation_mode()
+    infer_tag = "" if infer_mode == "tf" else f"_{infer_mode}"
     return (
         root
         / "results"
-        / f"transformer_evaluation_report_dual_{mode}_p{PRED_LEN_FC}{_physics_run_tag(mode)}.json"
+        / (
+            f"transformer_evaluation_report_dual_v2_{am}_p{PRED_LEN_FC}"
+            f"{_mask_run_tag()}{_physics_run_tag(am)}{infer_tag}.json"
+        )
     )
 
 
 def print_config_dual() -> None:
     hp = HYPERPARAMS
     print(
-        f"mode={hp['training_mode']} | run={get_run_name()} | "
+        f"mode={hp['training_mode']} ablation={ablation_mode()} "
+        f"mask_p={float(hp.get('force_mask_p', FORCE_MASK_P)):g} | run={get_run_name()} | "
         f"window={CONTEXT_LEN_FC}->{PRED_LEN_FC} slide={TRAIN_SLIDE_STEP_FC} | "
         f"arch={MODEL_ARCH} patch={PATCH_SIZE_FC} harmonics={SPINDLE_HARMONICS} d_model={D_MODEL} | "
         f"batch={hp['batch_size']} epochs={hp['max_epochs']} lr={hp['lr']}"
     )
-    if hp["training_mode"] == "physics_guided":
+    if get_ablation_spec()["use_phys_loss"]:
         print(
             f"lambda physics={LAMBDA_PHYSICS:g} "
             f"strain={LAMBDA_STRAIN:g} temp={LAMBDA_TEMP:g}"

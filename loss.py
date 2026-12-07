@@ -3,7 +3,7 @@ loss.py — PINN-Transformer 双通道 (Fc, Ft) 四项损失函数
 
 实现：
   L_data:    双通道数据残差项（Fc / Ft 归一化空间 MSE + 可选分通道方差惩罚）
-  L_physics: 物理约束项（预测合力幅值与微车削合力对齐，可切换至 Eq.15）
+  L_physics: 物理约束项（Fc / Ft 分通道微车削力，兼容合力与 Eq.15）
   L_strain:  应变约束项（Oxley 参考应变）
   L_temp:    温度约束项（范围 + 参考温度）
 
@@ -34,19 +34,20 @@ def _normalize_alpha_p_batch(alpha_p_um, batch_size: int, device, dtype) -> torc
 def _masked_mean(err: torch.Tensor, loss_mask: torch.Tensor | None) -> torch.Tensor:
     if loss_mask is None:
         return err.mean()
+    if err.dim() == 1 and loss_mask.dim() == 2:
+        loss_mask = _valid_windows(loss_mask)
     m = loss_mask.unsqueeze(-1) if loss_mask.dim() == err.dim() - 1 else loss_mask
     m_exp = m.expand_as(err)
     denom = m_exp.sum()
     if denom > 0:
         return (err * m_exp).sum() / denom
-    return err.mean()
+    return err.sum() * 0.0
 
 
 def _valid_windows(loss_mask):
     if loss_mask is None:
         return None
-    valid = loss_mask.any(dim=1)
-    return valid if valid.any() else None
+    return loss_mask.any(dim=1)
 
 
 def _window_mean(values, loss_mask):
@@ -87,22 +88,26 @@ def L_data(force_pred, force_true, loss_mask=None, add_variance_penalty=False):
 
     if add_variance_penalty:
         vp_w = float(config.HYPERPARAMS.get("variance_penalty_weight", 0.1))
-        if force_pred.dim() == 3:
+        valid = loss_mask
+        if loss_mask is not None and loss_mask.dim() == 2 and (
+            force_pred.dim() != 2 or force_pred.shape[-1] == 2
+        ):
             valid = _valid_windows(loss_mask)
+        pred = force_pred[valid] if valid is not None else force_pred
+        true = force_true[valid] if valid is not None else force_true
+        if pred.numel() == 0:
+            var_penalty = force_pred.sum() * 0.0
+        elif force_pred.dim() == 3:
             mask = loss_mask[valid] if valid is not None else None
-            pred = force_pred[valid] if valid is not None else force_pred
-            true = force_true[valid] if valid is not None else force_true
             pred_mean = _window_mean(pred, mask).unsqueeze(1)
             true_mean = _window_mean(true, mask).unsqueeze(1)
             std_pred = torch.sqrt(_window_mean((pred - pred_mean) ** 2, mask) + 1e-8)
             std_true = torch.sqrt(_window_mean((true - true_mean) ** 2, mask) + 1e-8)
             var_penalty = ((std_pred - std_true) ** 2).mean()
         elif force_pred.dim() >= 2 and force_pred.shape[-1] == 2:
-            vp_fc = (torch.var(force_pred[..., 0], unbiased=False) - torch.var(force_true[..., 0], unbiased=False)) ** 2
-            vp_ft = (torch.var(force_pred[..., 1], unbiased=False) - torch.var(force_true[..., 1], unbiased=False)) ** 2
-            var_penalty = 0.5 * (vp_fc + vp_ft)
+            var_penalty = (pred.var(dim=0, unbiased=False) - true.var(dim=0, unbiased=False)).square().mean()
         else:
-            var_penalty = (torch.var(force_pred, unbiased=False) - torch.var(force_true, unbiased=False)) ** 2
+            var_penalty = (pred.var(unbiased=False) - true.var(unbiased=False)) ** 2
         loss = loss + vp_w * var_penalty
 
     return loss
@@ -127,7 +132,7 @@ def L_physics(
 ):
     """
     L_physics：将双通道预测力 (Fc, Ft) 可微反归一化回牛顿力，
-    计算预测合力幅值 √(Fc² + Ft²)，与物理目标 F_i 在无量纲跨度下求 MSE。
+    在各通道的力跨度下计算物理 MSE；合力模型使用合力跨度。
     不做 [-1.5, 1.5] 硬截断，保留 6–7 μm 外延梯度。
     """
     del dt
@@ -135,7 +140,9 @@ def L_physics(
         raise ValueError(f"L_physics 期望 force_pred 最后一维为 2 (Fc, Ft)，收到 {tuple(force_pred.shape)}")
 
     if epsilon_dot.dim() == 1 and epsilon.dim() == 2:
-        epsilon_dot = epsilon_dot.view(-1, 1).expand_as(epsilon)
+        epsilon_dot = epsilon_dot.view(-1, 1)
+    if epsilon.dim() == 2:
+        epsilon_dot = epsilon_dot.expand_as(epsilon)
     epsilon_dot = torch.clamp(epsilon_dot, min=1e-8)
 
     # 反归一化温度：[0, 1] → [T_MIN, T_MAX] K
@@ -146,23 +153,27 @@ def L_physics(
         alpha_p_um, batch_size, force_pred.device, force_pred.dtype
     )
     model = config.HYPERPARAMS.get("physics_force_model", "legacy_eq15")
-    if model == "micro_turning_res":
+    micro_turning = model in ("micro_turning_dual", "micro_turning_res")
+    if micro_turning:
         if n_rpm is None or v_f_mm_min is None:
-            raise ValueError("micro_turning_res requires n_rpm and v_f_mm_min")
+            raise ValueError(f"{model} requires n_rpm and v_f_mm_min")
         n_rpm_b = _normalize_alpha_p_batch(n_rpm, batch_size, force_pred.device, force_pred.dtype)
         vf_b = _normalize_alpha_p_batch(v_f_mm_min, batch_size, force_pred.device, force_pred.dtype)
     elif model != "legacy_eq15":
         raise ValueError(f"Unknown physics_force_model: {model!r}")
-    if force_pred.dim() == 3 and epsilon.dim() == T.dim() == epsilon_dot.dim() == 2:
+    if force_pred.dim() == 3 and epsilon.dim() == T.dim() == 2:
         valid = _valid_windows(loss_mask)
-        mask = loss_mask[valid] if valid is not None else None
+        mask = None
         if valid is not None:
+            if not valid.any():
+                return force_pred.sum() * 0.0
+            mask = loss_mask[valid]
             force_pred = force_pred[valid]
             epsilon = epsilon[valid]
             T_raw = T_raw[valid]
             epsilon_dot = epsilon_dot[valid]
             alpha_p_b = alpha_p_b[valid]
-            if model == "micro_turning_res":
+            if micro_turning:
                 n_rpm_b = n_rpm_b[valid]
                 vf_b = vf_b[valid]
         force_pred = _window_mean(force_pred, mask)
@@ -174,11 +185,8 @@ def L_physics(
     sigma_ah = formulas.formula_2_sigma_ah(epsilon, epsilon_dot, T_raw)
     sigma_ath = formulas.formula_3_sigma_ath(T_raw)
     sigma_d = formulas.formula_4_sigma_d(epsilon_dot)
-    if model == "micro_turning_res":
+    if micro_turning:
         feed = formulas.feed_um_from_params(n_rpm_b, vf_b)
-        F_i = formulas.formula_1_micro_turning_res(alpha_p_b, feed, sigma_ah, sigma_ath, sigma_d)
-    else:
-        F_i = formulas.formula_1_complete(alpha_p_b, sigma_ah, sigma_ath, sigma_d)
 
     lo_fc, hi_fc, lo_ft, hi_ft = _resolve_force_bounds(force_min, force_max)
     span_fc = max(hi_fc - lo_fc, 1e-12)
@@ -186,6 +194,18 @@ def L_physics(
 
     fc_n = (force_pred[..., 0] + 1.0) * 0.5 * span_fc + lo_fc
     ft_n = (force_pred[..., 1] + 1.0) * 0.5 * span_ft + lo_ft
+    if model == "micro_turning_dual":
+        fc_phys, ft_phys = formulas.formula_1_micro_turning_dual(alpha_p_b, feed, sigma_ah, sigma_ath, sigma_d)
+        err_fc = ((fc_n - fc_phys.reshape_as(fc_n)) * (2.0 / span_fc)) ** 2
+        err_ft = ((ft_n - ft_phys.reshape_as(ft_n)) * (2.0 / span_ft)) ** 2
+        w_fc = float(config.HYPERPARAMS.get("loss_weight_fc", 0.5))
+        w_ft = float(config.HYPERPARAMS.get("loss_weight_ft", 0.5))
+        return (w_fc * _masked_mean(err_fc, loss_mask) + w_ft * _masked_mean(err_ft, loss_mask)) / max(w_fc + w_ft, 1e-12)
+
+    if model == "micro_turning_res":
+        F_i = formulas.formula_1_micro_turning_res(alpha_p_b, feed, sigma_ah, sigma_ath, sigma_d)
+    else:
+        F_i = formulas.formula_1_complete(alpha_p_b, sigma_ah, sigma_ath, sigma_d)
     f_res = formulas.resultant_force(fc_n, ft_n)
 
     if F_i.shape != f_res.shape and F_i.numel() == f_res.numel():
@@ -213,9 +233,10 @@ def L_strain(epsilon_pred_norm, loss_mask=None):
 
     if epsilon_pred_norm.dim() == 2:
         if loss_mask is not None:
-            msum = loss_mask.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-            eps_mean = (epsilon_pred_norm * loss_mask).sum(dim=-1, keepdim=True) / msum
-            eps_mean = eps_mean.squeeze(-1)
+            valid = _valid_windows(loss_mask)
+            if not valid.any():
+                return epsilon_pred_norm.sum() * 0.0
+            eps_mean = _window_mean(epsilon_pred_norm[valid], loss_mask[valid])
         else:
             eps_mean = epsilon_pred_norm.mean(dim=-1)
         return ((eps_mean - target) ** 2).mean()
@@ -359,7 +380,8 @@ def test_loss_functions():
     epsilon_pred = config.eps_phys_from_unit(eps_unit)
     T_pred = torch.full((batch_size, window), config.temp_unit_from_phys(700.0))
     alpha_p_um = torch.full((batch_size,), 3.0)
-    edot = torch.full((batch_size,), 1.0e4)
+    n_rpm = torch.full((batch_size,), 1000.0)
+    edot = formulas.kinematic_strain_rate(n_rpm, alpha_p_um)
     force_min = {"Fc": 0.15, "Ft": 0.30}
     force_max = {"Fc": 0.60, "Ft": 1.45}
 
@@ -375,7 +397,7 @@ def test_loss_functions():
         epsilon_pred_norm=eps_unit,
         epsilon_dot=edot,
         T_ref_K=torch.full((batch_size,), 700.0),
-        n_rpm=torch.full((batch_size,), 1000.0),
+        n_rpm=n_rpm,
         v_f_mm_min=torch.full((batch_size,), 2.0),
     )
     print(f"L_total = {loss_total.item():.6f} | {losses_dict}")

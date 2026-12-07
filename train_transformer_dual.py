@@ -73,7 +73,7 @@ def _compute_loss(
 ):
     del tf_ratio
     force_pred, eps_unit, T_unit, epsilon_dot = model(batch, tf_ratio=1.0)
-    epsilon_pred_abs = config.eps_phys_from_unit(eps_unit)
+    epsilon_pred_abs = config.eps_phys_from_unit(eps_unit) if eps_unit is not None else None
     loss, losses_dict = L_total(
         force_pred=force_pred,
         epsilon_pred=epsilon_pred_abs,
@@ -90,7 +90,7 @@ def _compute_loss(
         force_min=scaler.force_min,
         force_max=scaler.force_max,
         epsilon_dot=epsilon_dot,
-        T_ref_K=batch["T_ref_K"].squeeze(-1),
+        T_ref_K=batch["T_ref_K"].squeeze(-1) if "T_ref_K" in batch else None,
     )
     return loss, losses_dict, force_pred
 
@@ -375,9 +375,18 @@ def train(*, skip_diagnose: bool = False) -> None:
         "win_pred_std_fc", "win_pred_std_ft", "win_std_ratio_fc", "win_std_ratio_ft",
         "win_ac_corr_fc", "win_ac_corr_ft",
     )
+    spec = config.get_ablation_spec()
+    force_mask_p = float(config.HYPERPARAMS.get("force_mask_p", config.FORCE_MASK_P))
+    physics_model = config.HYPERPARAMS.get("physics_force_model", config.PHYSICS_FORCE_MODEL)
+    calibration = None
+    if physics_model == "micro_turning_dual" and (spec["use_phys_loss"] or spec["use_prior_discrepancy"]):
+        calibration = config.get_dual_physics_calibration()
+    elif spec["use_phys_loss"]:
+        calibration = config.get_physics_calibration()
     history = {
         "run_name": run_name,
         "training_mode": config.training_mode(),
+        "ablation_mode": spec["ablation_mode"],
         "model": "PINN_Transformer_Dual",
         "train_losses": [],
         "val_losses": [],
@@ -413,11 +422,15 @@ def train(*, skip_diagnose: bool = False) -> None:
         "config": dict(config.HYPERPARAMS),
         "scaler": scaler.to_dict(),
         "dual": {
+            "schema_version": config.DUAL_SCHEMA_VERSION,
+            **spec,
+            "edot_source": "kinematic" if spec["use_phys_heads"] else "none",
+            "force_mask_p": force_mask_p,
             "context_len": config.CONTEXT_LEN_FC,
             "pred_len": config.PRED_LEN_FC,
             "slide_step": config.TRAIN_SLIDE_STEP_FC,
             "infer_stride": config.INFER_STRIDE_FC,
-            "decoder_mode": "residual_1rev_anchor",
+            "decoder_mode": "residual_design_c",
             "arch": config.MODEL_ARCH,
             "patch_size_fc": config.PATCH_SIZE_FC,
             "spindle_harmonics": config.SPINDLE_HARMONICS,
@@ -425,23 +438,27 @@ def train(*, skip_diagnose: bool = False) -> None:
             "nhead": config.NHEAD,
             "num_layers": config.NUM_LAYERS,
             "dim_ff": config.DIM_FF,
-            "physics_force_model": config.HYPERPARAMS.get("physics_force_model", config.PHYSICS_FORCE_MODEL),
-            "physics_calibration": config.get_physics_calibration(),
+            "physics_force_model": physics_model,
+            "physics_calibration": calibration,
             "vib_ratio_model": config.VIB_RATIO_MODEL,
             "force_channels": list(FORCE_CHANNELS),
             "vib_channels": list(VIB_CHANNELS),
             "channel_map": {**FORCE_NPZ_KEYS, **VIB_NPZ_KEYS},
         },
     }
+    checkpoint_metadata = {key: history[key] for key in (
+        "dual", "run_name", "training_mode", "ablation_mode", "config", "scaler",
+    )}
     selection_metric = config.get_selection_metric()
     es_metric = config.get_early_stopping_metric()
     mode = config.training_mode()
     physics_start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
-    select_from_epoch = physics_start if mode == "physics_guided" else 1
+    select_from_epoch = physics_start if spec["use_phys_loss"] else 1
     history["select_from_epoch"] = select_from_epoch
     history["selection_rule"] = f"val {selection_metric}; eligible only if epoch>={select_from_epoch}"
 
     best_val_sel = float("inf")
+    best_val_es = float("inf")
     best_val_data = float("inf")
     best_val_data_all = float("inf")
     best_val_total = float("inf")
@@ -450,7 +467,7 @@ def train(*, skip_diagnose: bool = False) -> None:
     es_patience = int(config.HYPERPARAMS["early_stopping_patience"])
     warmup_epochs_int = int(math.ceil(float(config.HYPERPARAMS.get("warmup_epochs", 0))))
     collapse_streak = {"Fc": 0, "Ft": 0}
-    print(f"选模/早停指标={selection_metric}，patience={es_patience}，可竞争 epoch>={select_from_epoch}（mode={mode}）")
+    print(f"选模={selection_metric}，早停={es_metric}，patience={es_patience}，可竞争 epoch>={select_from_epoch}（mode={mode}）")
 
     diag_log_path = output_dir / "diagnosis_epoch.jsonl"
     if diag_log_path.exists():
@@ -469,6 +486,9 @@ def train(*, skip_diagnose: bool = False) -> None:
 
         for batch_i, batch in enumerate(train_loader):
             batch = {k: v.to(config.device) if hasattr(v, "to") else v for k, v in batch.items()}
+            if force_mask_p > 0:
+                bs = batch["force_ctx"].size(0)
+                batch["force_valid"] = torch.rand((bs, 1, 1), device=batch["force_ctx"].device) >= force_mask_p
             optimizer.zero_grad()
             loss, ld, _ = _compute_loss(model, batch, epoch, scaler)
             assert_finite_loss(loss, epoch=epoch, batch_i=batch_i)
@@ -586,9 +606,10 @@ def train(*, skip_diagnose: bool = False) -> None:
 
         val_phys = _physics_compliance_score(val_dict)
         min_delta = config.HYPERPARAMS["early_stopping_min_delta"]
-        metric_val = _metric_from_breakdown(val_dict, es_metric)
+        sel_val = _metric_from_breakdown(val_dict, selection_metric)
+        es_val = _metric_from_breakdown(val_dict, es_metric)
         eligible = epoch >= select_from_epoch
-        improved_sel = eligible and (metric_val < best_val_sel - min_delta)
+        save_best = eligible and (sel_val < best_val_sel - min_delta)
         improved_data = eligible and (val_data < best_val_data - min_delta)
         improved_total = eligible and (val_loss < best_val_total - min_delta)
         improved_phys = eligible and (val_phys < best_val_physics - min_delta)
@@ -599,8 +620,8 @@ def train(*, skip_diagnose: bool = False) -> None:
             history["best_epoch_data_all"] = epoch
             history["best_val_data_loss_all"] = best_val_data_all
 
-        if epoch == select_from_epoch and mode == "physics_guided":
-            print(f"  >> 选模窗口开启：epoch>={select_from_epoch}，此后用 val {selection_metric} 竞争 best.pt / 早停")
+        if epoch == select_from_epoch and spec["use_phys_loss"]:
+            print(f"  >> 选模窗口开启：epoch>={select_from_epoch}，此后用 val {selection_metric} 竞争 best.pt")
 
         if improved_data:
             best_val_data = val_data
@@ -614,16 +635,17 @@ def train(*, skip_diagnose: bool = False) -> None:
             best_val_physics = val_phys
             history["best_epoch_physics"] = epoch
             history["best_val_physics_compliance"] = best_val_physics
-        if improved_sel:
-            best_val_sel = metric_val
+        if save_best:
+            best_val_sel = sel_val
             history["best_epoch"] = epoch
             history["best_val_loss"] = best_val_sel
+        if eligible and es_val < best_val_es - min_delta:
+            best_val_es = es_val
             patience = 0
-            save_best = True
-        else:
-            save_best = False
-            if eligible and epoch > warmup_epochs_int:
-                patience += 1
+        elif eligible and epoch > warmup_epochs_int:
+            patience += 1
+        if selection_metric != es_metric:
+            print(f"  >> best selection ({selection_metric})={best_val_sel:.6f}, best early stop ({es_metric})={best_val_es:.6f}")
 
         print(
             f"  >> best_metric={selection_metric} | eligible={eligible} | "
@@ -651,11 +673,7 @@ def train(*, skip_diagnose: bool = False) -> None:
                     "best_metric": selection_metric,
                     "select_from_epoch": select_from_epoch,
                     "tf_ratio": tf_ratio,
-                    "run_name": run_name,
-                    "training_mode": mode,
-                    "scaler": scaler.to_dict(),
-                    "config": dict(config.HYPERPARAMS),
-                    "dual": history["dual"],
+                    **checkpoint_metadata,
                 },
                 best_pt_path,
             )
@@ -671,7 +689,7 @@ def train(*, skip_diagnose: bool = False) -> None:
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "val_loss": val_loss,
-                    "scaler": scaler.to_dict(),
+                    **checkpoint_metadata,
                 },
                 output_dir / f"checkpoint_epoch_{epoch}.pt",
             )
@@ -695,10 +713,12 @@ def train(*, skip_diagnose: bool = False) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 训练")
-    parser.add_argument(
+    modes_group = parser.add_mutually_exclusive_group()
+    modes_group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"], default=None)
+    modes_group.add_argument(
         "--training-mode",
         choices=["data_driven", "physics_guided", "both"],
-        default="both",
+        default=None,
         help="默认 both：先 data_driven 再 physics_guided",
     )
     parser.add_argument("--skip-diagnose", action="store_true", help="跳过开训诊断（不建议）")
@@ -709,10 +729,15 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-    modes = ["data_driven", "physics_guided"] if args.training_mode == "both" else [args.training_mode]
+    if args.ablation_mode is not None:
+        modes = [args.ablation_mode]
+    elif args.training_mode in (None, "both"):
+        modes = ["m0", "m3"]
+    else:
+        modes = [config.resolve_ablation_mode(training_mode=args.training_mode)]
     try:
-        for m in modes:
-            config.set_training_mode(m)
+        for am in modes:
+            config.set_ablation_mode(am)
             train(skip_diagnose=args.skip_diagnose)
     except DiagnosisAbort as exc:
         print(f"\n[DIAG ABORT] {exc}")

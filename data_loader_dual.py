@@ -25,7 +25,7 @@ from data_utils import (
     resolve_cutting_params,
     strip_abnormal_mark,
 )
-from formulas import window_physics_refs
+from formulas import solve_process_refs, window_physics_refs
 from scaler import FORCE_CHANNELS, VIB_CHANNELS, FeatureScaler
 
 FORCE_NPZ_KEYS: Dict[str, str] = {
@@ -186,7 +186,13 @@ def build_dual_scaler(
     path = Path(stats_path) if stats_path is not None else config.DUAL_NORM_STATS_JSON
     if path.exists() and not recompute:
         cached = json.loads(path.read_text(encoding="utf-8"))
-        if _has_4ch_schema(cached):
+        if (
+            _has_4ch_schema(cached)
+            and cached.get("train_files") == list(train_files)
+            and cached.get("channel_map") == {**FORCE_NPZ_KEYS, **VIB_NPZ_KEYS}
+            and cached.get("data_dir") is not None
+            and Path(str(cached["data_dir"])).resolve() == Path(data_dir).resolve()
+        ):
             return FeatureScaler(norm_stats=cached)
     stats = compute_dual_norm_stats(train_files, data_dir)
     save_dual_norm_stats(stats, path)
@@ -290,6 +296,14 @@ class DualSeq2SeqDataset(Dataset):
         target_r = int(config.VIB_RATIO_MODEL)
         cl = self.context_len
 
+        refs = solve_process_refs(alpha_p, n_rpm, v_f)
+        eps_u = float(config.eps_unit_from_phys(refs["eps_ref"]))
+        temp_k = float(refs["T_ref_K"])
+        temp_u = float(config.temp_unit_from_phys(temp_k))
+        edot_kin = float(refs["edot_kin"])
+        p_mech_n = np.array([[refs["Fc_mech_N"], refs["Ft_mech_N"]]], dtype=np.float32)
+        p_mech_norm = self.scaler.normalize_force(p_mech_n).astype(np.float32)  # shape [1, 2]
+
         out: List[Dict] = []
         for start in range(0, max_start + 1, self.slide_step):
             end = start + self.total_len
@@ -309,11 +323,6 @@ class DualSeq2SeqDataset(Dataset):
             ctx_force = seg_force[:cl]   # [cl, 2]: (Fc, Ft)
             tgt_force = seg_force[cl:]   # [pl, 2]: (Fc, Ft)
 
-            # 剪切区参考温度使用过去 0.15 s 的主切削力 Fc 均值（第 0 维）
-            fc_mean = float(np.mean(force[start : start + cl, 0]))
-            feed_um = v_f * 1000.0 / max(n_rpm, 1e-6)
-            eps_u, temp_u, temp_k = context_physics_norm(feed_um, alpha_p, fc_mean)
-
             out.append(
                 {
                     "force_ctx": ctx_force,
@@ -322,6 +331,8 @@ class DualSeq2SeqDataset(Dataset):
                     "eps_ctx": np.full(cl, eps_u, dtype=np.float32),
                     "T_ctx": np.full(cl, temp_u, dtype=np.float32),
                     "T_ref_K": np.float32(temp_k),
+                    "P_mech_norm": p_mech_norm,
+                    "edot_kin": np.float32(edot_kin),
                     "alpha_p": np.float32(self.scaler.normalize_alpha_p(alpha_p)),
                     "alpha_p_um": np.float32(alpha_p),
                     "n_rpm": np.float32(n_rpm),
@@ -354,6 +365,8 @@ class DualSeq2SeqDataset(Dataset):
             "eps_ctx": torch.from_numpy(s["eps_ctx"]),
             "T_ctx": torch.from_numpy(s["T_ctx"]),
             "T_ref_K": torch.tensor([s["T_ref_K"]], dtype=torch.float32),
+            "P_mech_norm": torch.tensor(s["P_mech_norm"], dtype=torch.float32),
+            "edot_kin": torch.tensor(s["edot_kin"], dtype=torch.float32),
             "alpha_p": torch.tensor([s["alpha_p"]], dtype=torch.float32),
             "alpha_p_um": torch.tensor([s["alpha_p_um"]], dtype=torch.float32),
             "n_rpm": torch.tensor([s["n_rpm"]], dtype=torch.float32),
@@ -383,6 +396,8 @@ def collate_dual_batch(batch: List[Dict]) -> Dict:
         "eps_ctx": stack("eps_ctx"),
         "T_ctx": stack("T_ctx"),
         "T_ref_K": stack("T_ref_K"),
+        "P_mech_norm": stack("P_mech_norm"),
+        "edot_kin": stack("edot_kin"),
         "alpha_p": stack("alpha_p"),
         "alpha_p_um": stack("alpha_p_um"),
         "n_rpm": stack("n_rpm"),

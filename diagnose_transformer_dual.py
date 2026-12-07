@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 import config
+import formulas
 from data_loader_dual import load_dual_split
 from data_utils import experiment_stem
 
@@ -128,15 +129,15 @@ def check_batch_shapes(batch: dict) -> List[Check]:
 
 
 def check_lambda_schedule() -> List[Check]:
-    mode = config.training_mode()
+    use_phys_loss = config.get_ablation_spec()["use_phys_loss"]
     start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
     lam0 = config.get_lambdas(1)
     lam_on = config.get_lambdas(start + 1)
     phys0 = float(lam0["lambda_physics"])
     phys_on = float(lam_on["lambda_physics"])
-    if mode == "data_driven":
+    if not use_phys_loss:
         all_zero = all(
-            float(lam0[k]) == 0.0 for k in ("lambda_physics", "lambda_strain", "lambda_temp")
+            float(lam[k]) == 0.0 for lam in (lam0, lam_on) for k in ("lambda_physics", "lambda_strain", "lambda_temp")
         )
         return [
             _check("lambda_data_driven_zero", all_zero, "data_driven 物理 λ 全程为 0"),
@@ -168,7 +169,7 @@ def check_pe_timeline(model) -> List[Check]:
     cl, pl, patch = model.context_len, model.pred_len, model.patch_size
     divides = patch > 0 and cl % patch == 0 and pl % patch == 0
     out = [
-        _check("no_pointwise_pe", not hasattr(model, "pos_enc"), "使用物理相位与相对时间"),
+        _check("no_pointwise_pe", not hasattr(model, "pos_enc"), f"PE={model.pe_kind}，包含相对时间"),
         _check("patch_divisibility", divides, f"context={cl}, pred={pl}, P={patch}"),
         _check("spindle_harmonics", model.spindle_harmonics == config.SPINDLE_HARMONICS,
                f"K={model.spindle_harmonics}"),
@@ -180,6 +181,9 @@ def check_pe_timeline(model) -> List[Check]:
         pred_steps = (torch.arange(pl // patch, device=force.device) + 1) * patch
         ctx = model._phase_time_features(probe, ctx_steps)
         pred = model._phase_time_features(probe, pred_steps)
+        varied = model._phase_time_features({**probe, "fs_fc": config.FORCE_FS_HZ * 1.1}, pred_steps)
+        fs_ok = torch.equal(pred, varied) if model.pe_kind == "sinusoidal" else not torch.allclose(pred, varied)
+        out.append(_check("pe_sampling_rate", fs_ok, f"采样率响应符合 {model.pe_kind}"))
         out.append(_check("phase_time_finite", _tensor_finite(ctx) and _tensor_finite(pred),
                           "上下文块与预测节点的相位及时间特征均应有限"))
         out.append(_check("phase_time_distinct_starts",
@@ -211,32 +215,22 @@ def check_model_logic(model, batch: dict) -> List[Check]:
         return out
 
     force_pred, eps, T, edot = model(b0, tf_ratio=1.0)
-    shape_ok = (force_pred.shape == b0["force_tgt"].shape
-                and eps.shape == T.shape == force_pred.shape[:2] and edot.shape == force_pred.shape[:1])
-    out.append(
-        _check(
-            "forward_shape",
-            shape_ok,
-            f"pred={tuple(force_pred.shape)} edot={tuple(edot.shape)}",
-        )
-    )
-    edot_lo, edot_hi = float(config.EPS_DOT_MIN), float(config.EPS_DOT_MAX)
-    edot_ok = bool(((edot >= edot_lo) & (edot <= edot_hi)).all().item())
-    out.append(_check("strain_rate_range", edot_ok, f"ε̇ 在 [{edot_lo:g}, {edot_hi:g}] s^-1"))
-    out.append(
-        _check(
-            "pred_finite",
-            _tensor_finite(force_pred) and _tensor_finite(eps) and _tensor_finite(T),
-            "输出有限",
-        )
-    )
-    out.append(
-        _check(
-            "heads_unit_interval",
-            bool(((eps >= 0) & (eps <= 1)).all().item() and ((T >= 0) & (T <= 1)).all().item()),
-            "ε/T 头落在 [0,1]（sigmoid）",
-        )
-    )
+    out.append(_check("no_head_edot", not hasattr(model, "head_edot"), "无可训练应变率头"))
+    out.append(_check("forward_shape", force_pred.shape == b0["force_tgt"].shape, f"pred={tuple(force_pred.shape)}"))
+    out.append(_check("pred_finite", _tensor_finite(force_pred), "预测力有限"))
+    if model.use_phys_heads:
+        for name, value in (("eps", eps), ("T", T)):
+            ok = (value is not None and value.shape == force_pred.shape[:2] and _tensor_finite(value)
+                  and bool(((value >= 0) & (value <= 1)).all()))
+            out.append(_check(f"head_{name}_unit_interval", ok, f"{name} 逐点输出有限且位于 [0,1]"))
+        expected = formulas.kinematic_strain_rate(b0["n_rpm"].reshape(-1), b0["alpha_p_um"].reshape(-1))
+        fallback = model({k: v for k, v in b0.items() if k != "edot_kin"})[3]
+        for name, value in (("edot_kin", edot), ("edot_fallback", fallback)):
+            ok = (value is not None and value.shape == force_pred.shape[:1] and _tensor_finite(value)
+                  and torch.allclose(value, expected.to(value), rtol=1e-5, atol=1e-6))
+            out.append(_check(name, ok, "应变率与运动学公式一致"))
+    else:
+        out.append(_check("no_physics_outputs", eps is None and T is None and edot is None, "物理输出均为 None"))
 
     # 预测窗的真实力不进入编码器，也不进入解码器
     mem1 = model._encode_memory(b0)
@@ -252,11 +246,9 @@ def check_model_logic(model, batch: dict) -> List[Check]:
         )
     )
     fp_fut, eps_fut, T_fut, _ = model(b_fut, tf_ratio=1.0)
-    pred_diff = max(
-        float((force_pred - fp_fut).abs().max().item()),
-        float((eps - eps_fut).abs().max().item()),
-        float((T - T_fut).abs().max().item()),
-    )
+    pred_diff = (force_pred - fp_fut).abs().max().item()
+    if model.use_phys_heads:
+        pred_diff = max(pred_diff, (eps - eps_fut).abs().max().item(), (T - T_fut).abs().max().item())
     out.append(
         _check(
             "pred_ignores_future_force",
@@ -274,13 +266,36 @@ def check_model_logic(model, batch: dict) -> List[Check]:
         vib_used = bool((force_pred - fp_vib).abs().max().item() > 1e-6)
         out.append(_check(f"vib_{name}_affects_prediction", vib_used, f"扰动 {name} 会改变力预测"))
 
-    # 以零力上下文固定一转锚点，单独检验原始 RPM 对相位特征的影响。
-    phase_probe = {**b0, "force_ctx": torch.zeros_like(b0["force_ctx"])}
+    force_ctx = b0["force_ctx"]
+    warm = torch.ones_like(force_ctx[:, :1, :1], dtype=torch.bool)
+    phase_probe = {**b0, "force_valid": warm}
+    fixed_index = model.pe_kind == "sinusoidal" and model.anchor_kind == "window_mean"
+    if fixed_index:
+        phase_probe.pop("anchor_override", None)
+        ramp = torch.linspace(-1, 1, force_ctx.size(1), device=force_ctx.device, dtype=force_ctx.dtype)
+        phase_probe["force_ctx"] = ramp.view(1, -1, 1).expand_as(force_ctx)
+    else:
+        phase_probe["anchor_override"] = torch.zeros_like(force_ctx[:, :1, :])
     fp_ref = model(phase_probe)[0]
     fp_rpm = model({**phase_probe, "n_rpm": b0["n_rpm"] * 1.1})[0]
     rpm_diff = (fp_ref - fp_rpm).abs().max().item()
-    out.append(_check("phase_rpm_affects_prediction", rpm_diff > 1e-6,
-                      f"锚点和归一化工况固定，转速改变后预测最大差 {rpm_diff:.3e}"))
+    out.append(_check("phase_rpm_response", rpm_diff == 0.0 if fixed_index else rpm_diff > 1e-6,
+                      f"归一化工况固定，转速改变后预测最大差 {rpm_diff:.3e}"))
+
+    prior = b0.get("P_mech_norm")
+    if prior is None:
+        prior = torch.zeros_like(force_ctx[:, 0, :])
+    prior_probe = {**b0, "force_valid": warm, "P_mech_norm": prior}
+    prior_ref = model(prior_probe)[0]
+    prior_pred = model({**prior_probe, "P_mech_norm": prior + 0.5})[0]
+    prior_diff = (prior_ref - prior_pred).abs().max().item()
+    out.append(_check("prior_coupling", prior_diff > 1e-6 if model.use_prior_discrepancy else prior_diff == 0.0,
+                      f"先验改变后预测最大差 {prior_diff:.3e}"))
+
+    cold = {**b0, "force_valid": torch.zeros_like(warm)}
+    cold_shifted = {**cold, "force_ctx": force_ctx + 1.23}
+    cold_diff = (model(cold)[0] - model(cold_shifted)[0]).abs().max().item()
+    out.append(_check("masked_force_zero_leakage", cold_diff == 0.0, f"屏蔽力改变后预测最大差 {cold_diff:.3e}"))
 
     r = int(model.vib_ratio)
     out.append(
@@ -314,6 +329,7 @@ def check_model_logic(model, batch: dict) -> List[Check]:
 
 def check_backward(model, batch: dict, scaler) -> List[Check]:
     from loss import L_total
+    from model_transformer_dual import count_parameters
 
     was_training = model.training
     model.eval()  # 关 dropout，避免随机把振动支路梯度打成 0
@@ -324,7 +340,7 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
     dt_val = float(dt.reshape(-1)[0].item()) if torch.is_tensor(dt) else None
     loss, ld = L_total(
         force_pred=force_pred,
-        epsilon_pred=config.eps_phys_from_unit(eps_u),
+        epsilon_pred=config.eps_phys_from_unit(eps_u) if eps_u is not None else None,
         epsilon_pred_norm=eps_u,
         T_pred=T_u,
         force_true=b0["force_tgt"],
@@ -338,7 +354,7 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
         force_min=scaler.force_min,
         force_max=scaler.force_max,
         epsilon_dot=edot,
-        T_ref_K=b0["T_ref_K"].squeeze(-1),
+        T_ref_K=b0["T_ref_K"].squeeze(-1) if "T_ref_K" in b0 else None,
     )
     if not bool(torch.isfinite(loss).item()):
         model.train(was_training)
@@ -349,6 +365,11 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
     required = [
         "tgt_embed.weight", "head_force.0.weight", "head_force.2.weight",
     ]
+    if model.use_phys_heads:
+        lam = config.get_lambdas(1)
+        for head, key in (("head_eps", "lambda_strain"), ("head_t", "lambda_temp")):
+            if lam["lambda_physics"] > 0 or lam[key] > 0:
+                required.extend([f"{head}.0.weight", f"{head}.2.weight"])
     for branch in ("c", "t"):
         required.extend([
             f"force_patch_{branch}.patch_conv.weight", f"force_patch_{branch}.local_conv.weight",
@@ -366,6 +387,8 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
     model.zero_grad(set_to_none=True)
     model.train(was_training)
     return [
+        _check("physics_head_modules", model.use_phys_heads or (model.head_eps is None and model.head_t is None),
+               f"{model.ablation_mode} 参数量={count_parameters(model):,}"),
         _check("backward_loss_finite", True, f"loss={float(loss.item()):.6f} total={ld.get('total')}"),
         _check("required_grads", not bad, f"权重缺失、无梯度或梯度为零: {bad}" if bad else "各关键层梯度非零"),
         _check("grad_norm_finite", np.isfinite(gn_f), f"||g||={gn_f:.4g}"),
@@ -450,7 +473,7 @@ def check_epoch_health(
     warmup_epochs: int = 0,
     collapse_streak: Optional[Dict[str, int]] = None,
 ) -> List[Check]:
-    mode = config.training_mode()
+    use_phys_loss = config.get_ablation_spec()["use_phys_loss"]
     start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
     out: List[Check] = []
     for name, ld in (("train", train_ld), ("val", val_ld)):
@@ -458,7 +481,7 @@ def check_epoch_health(
         out.append(_check(f"epoch_{name}_finite", np.isfinite(tot), f"{name} total={tot}"))
 
     w_phys = float(train_ld.get("w_physics", 0.0))
-    if mode == "data_driven":
+    if not use_phys_loss:
         out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"data_driven w_physics={w_phys}（应为 0）"))
     elif bool(config.HYPERPARAMS.get("physics_fixed_weights", False)) or epoch > start:
         out.append(_check("epoch_phys_after_start", w_phys > 0.0, f"ep{epoch} w_physics={w_phys}（应>0）", warn=True))
@@ -530,10 +553,20 @@ def append_epoch_log(path: Path, epoch: int, checks: List[Check], extra: dict) -
 
 
 def main() -> None:
+    import argparse
     import sys
 
     from data_loader_dual import create_dataloaders_dual
     from model_transformer_dual import PINN_Transformer_Dual
+
+    parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 诊断")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"])
+    group.add_argument("--training-mode", choices=["data_driven", "physics_guided"])
+    args = parser.parse_args()
+    config.set_ablation_mode(config.resolve_ablation_mode(
+        training_mode=args.training_mode, ablation_mode=args.ablation_mode,
+    ))
 
     if sys.platform == "win32":
         try:

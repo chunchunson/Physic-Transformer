@@ -49,15 +49,12 @@ def _smooth_epsilon_1d(eps: np.ndarray, kernel: int = 5) -> np.ndarray:
 
 
 def _extract_eps_dot(data: Dict[str, Any], mask: np.ndarray, eps: np.ndarray, t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """优先使用模型直接预测的 epsilon_dot；缺失时回退有限差分。"""
+    """仅读取模型保存的运动学 epsilon_dot；缺失（如 M0/M1）时不伪造有限差分。"""
+    del eps
     if "epsilon_dot" in data:
         edot = np.asarray(data["epsilon_dot"], dtype=np.float64).reshape(-1)[mask]
         if edot.size > 0 and np.any(np.isfinite(edot)):
             return t, edot
-    dt = float(np.median(np.diff(t))) if t.size > 1 else 1.0 / config.FORCE_FS_HZ
-    eps_s = _smooth_epsilon_1d(eps, kernel=5)
-    if eps_s.size > 2:
-        return t[1:-1], (eps_s[2:] - eps_s[:-2]) / (2.0 * dt)
     return np.array([]), np.array([])
 
 
@@ -155,6 +152,9 @@ def _channel_eval_metrics(
     m = calculate_metrics(y_true, y_pred)
     m["MSE_N"] = m["MSE"]
     m["RMSE_h005"] = m["RMSE"]
+    m["bias"] = float(np.mean(y_pred - y_true))
+    centered_diff = (y_pred - np.mean(y_pred)) - (y_true - np.mean(y_true))
+    m["centered_RMSE"] = float(np.sqrt(np.mean(centered_diff ** 2)))
     if bounds is not None:
         lo, hi = bounds
         yn = _normalize_1d(y_true, lo, hi)
@@ -163,16 +163,24 @@ def _channel_eval_metrics(
         m["norm_sse"] = float(np.sum((yn - pn) ** 2))
         m["norm_count"] = int(len(yn))
 
+    prior_key = f"{ch}_prior"
+    if prior_key in data:
+        prior_val = float(np.asarray(data[prior_key]).reshape(-1)[0])
+        if np.isfinite(prior_val):
+            m["prior_RMSE"] = float(np.sqrt(np.mean((prior_val - y_true) ** 2)))
+            m["prior_bias"] = float(np.mean(prior_val - y_true))
+
     persist_key = f"{ch}_persist"
     if persist_key in data:
         y_per = np.asarray(data[persist_key], dtype=np.float64).reshape(-1)[mask]
-        ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
-        ss_res_p = float(np.sum((y_true - y_per) ** 2))
-        persist_r2 = float(1.0 - ss_res_p / ss_tot) if ss_tot > 0 else float("nan")
-        m["persist_R2"] = persist_r2
-        m["delta_R2_vs_persist"] = float(m["R2"] - persist_r2) if np.isfinite(m["R2"]) and np.isfinite(persist_r2) else float("nan")
-        m["persist_RMSE"] = float(np.sqrt(np.mean((y_per - y_true) ** 2)))
-        m["persist_RMSE_h005"] = m["persist_RMSE"]
+        if np.all(np.isfinite(y_per)):
+            ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+            ss_res_p = float(np.sum((y_true - y_per) ** 2))
+            persist_r2 = float(1.0 - ss_res_p / ss_tot) if ss_tot > 0 else float("nan")
+            m["persist_R2"] = persist_r2
+            m["delta_R2_vs_persist"] = float(m["R2"] - persist_r2) if np.isfinite(m["R2"]) and np.isfinite(persist_r2) else float("nan")
+            m["persist_RMSE"] = float(np.sqrt(np.mean((y_per - y_true) ** 2)))
+            m["persist_RMSE_h005"] = m["persist_RMSE"]
     return m
 
 
@@ -446,49 +454,147 @@ def _summarize_subset(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         ch_rows = [x["channels"][ch] for x in rows if "channels" in x and ch in x["channels"]]
         out[f"mean_R2_{ch}"] = _mean_finite([c.get("R2") for c in ch_rows])
         out[f"mean_RMSE_{ch}"] = _mean_finite([c.get("RMSE") for c in ch_rows])
+        out[f"mean_bias_{ch}"] = _mean_finite([c.get("bias") for c in ch_rows])
+        out[f"mean_centered_RMSE_{ch}"] = _mean_finite([c.get("centered_RMSE") for c in ch_rows])
+        out[f"mean_prior_RMSE_{ch}"] = _mean_finite([c.get("prior_RMSE") for c in ch_rows])
         out[f"mean_persist_RMSE_{ch}"] = _mean_finite([c.get("persist_RMSE") for c in ch_rows])
         out[f"mean_MSE_norm_{ch}"] = _mean_finite([c.get("MSE_norm") for c in ch_rows])
     return out
 
 
-def _load_baseline_report() -> Optional[Dict[str, Any]]:
-    name = f"transformer_evaluation_report_dual_data_driven_p{config.PRED_LEN_FC}.json"
-    path = _REPO_ROOT / "results" / name
+def _metrics_from_rollout_npz(data: Dict[str, Any]) -> Dict[str, Any]:
+    """严格按单个 lead 块汇总多步滚动指标（绝不将不同步长混在一起求均值）。"""
+    pred_blocks = np.asarray(data["pred_blocks"], dtype=np.float64)            # [O, S, W, 2]
+    tgt_blocks = np.asarray(data["target_blocks"], dtype=np.float64)           # [O, S, W, 2]
+    pa_blocks = np.asarray(data["persist_anchor_blocks"], dtype=np.float64)
+    pl_blocks = np.asarray(data["persist_last_blocks"], dtype=np.float64)
+    lead_blocks = [int(x) for x in np.asarray(data["lead_blocks"]).reshape(-1)]
+
+    leads: Dict[str, Dict[str, Any]] = {}
+    for lead in lead_blocks:
+        idx = lead - 1
+        ch_metrics: Dict[str, Dict[str, float]] = {}
+        for ch_i, ch in enumerate(FORCE_CHANNELS):
+            yt = tgt_blocks[:, idx, :, ch_i].reshape(-1)
+            yp = pred_blocks[:, idx, :, ch_i].reshape(-1)
+            pa = pa_blocks[:, idx, :, ch_i].reshape(-1)
+            pl = pl_blocks[:, idx, :, ch_i].reshape(-1)
+            m = calculate_metrics(yt, yp)
+            centered_diff = (yp - np.mean(yp)) - (yt - np.mean(yt))
+            ch_metrics[ch] = {
+                "RMSE": float(m["RMSE"]),
+                "R2": float(m["R2"]),
+                "bias": float(np.mean(yp - yt)),
+                "centered_RMSE": float(np.sqrt(np.mean(centered_diff ** 2))),
+                "persist_anchor_RMSE": float(np.sqrt(np.mean((pa - yt) ** 2))),
+                "persist_last_RMSE": float(np.sqrt(np.mean((pl - yt) ** 2))),
+            }
+        leads[f"{lead * 5}ms"] = {
+            "lead_block": lead,
+            "lead_ms": lead * 5,
+            "RMSE": float(0.5 * (ch_metrics["Fc"]["RMSE"] + ch_metrics["Ft"]["RMSE"])),
+            "R2": float(np.nanmean([ch_metrics["Fc"]["R2"], ch_metrics["Ft"]["R2"]])),
+            "persist_anchor_RMSE": float(
+                0.5 * (ch_metrics["Fc"]["persist_anchor_RMSE"] + ch_metrics["Ft"]["persist_anchor_RMSE"])
+            ),
+            "channels": ch_metrics,
+        }
+
+    return {
+        "file_name": str(data.get("file_name", "")),
+        "mode": "rollout",
+        "n_origins": int(pred_blocks.shape[0]),
+        "leads": leads,
+    }
+
+
+def _summarize_rollout_subset(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    lead_keys: List[str] = list(rows[0]["leads"].keys()) if rows else []
+    leads_out: Dict[str, Dict[str, Any]] = {}
+    for lk in lead_keys:
+        lr = [r["leads"][lk] for r in rows if lk in r.get("leads", {})]
+        entry: Dict[str, Any] = {
+            "n_files": len(lr),
+            "mean_RMSE": _mean_finite([x.get("RMSE") for x in lr]),
+            "mean_R2": _mean_finite([x.get("R2") for x in lr]),
+            "mean_persist_anchor_RMSE": _mean_finite([x.get("persist_anchor_RMSE") for x in lr]),
+        }
+        for ch in FORCE_CHANNELS:
+            cr = [x["channels"][ch] for x in lr if ch in x.get("channels", {})]
+            entry[f"mean_RMSE_{ch}"] = _mean_finite([c.get("RMSE") for c in cr])
+            entry[f"mean_R2_{ch}"] = _mean_finite([c.get("R2") for c in cr])
+            entry[f"mean_bias_{ch}"] = _mean_finite([c.get("bias") for c in cr])
+            entry[f"mean_centered_RMSE_{ch}"] = _mean_finite([c.get("centered_RMSE") for c in cr])
+            entry[f"mean_persist_anchor_RMSE_{ch}"] = _mean_finite([c.get("persist_anchor_RMSE") for c in cr])
+            entry[f"mean_persist_last_RMSE_{ch}"] = _mean_finite([c.get("persist_last_RMSE") for c in cr])
+        leads_out[lk] = entry
+    return {"n_files": len(rows), "leads": leads_out}
+
+
+def _load_baseline_report(infer_mode: str = "tf") -> Optional[Dict[str, Any]]:
+    """严格读取同一推理模式下的 M0 纯黑箱基线报告（绝不跨模式回退到 tf）。"""
+    path = config.get_evaluation_report_path(_REPO_ROOT, mode="m0", infer_mode=infer_mode)
     if not path.exists():
         return None
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
-def _compare_with_baseline(report: Dict[str, Any], baseline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _compare_with_baseline(
+    report: Dict[str, Any],
+    baseline: Optional[Dict[str, Any]],
+    infer_mode: str = "tf",
+) -> Dict[str, Any]:
     if baseline is None:
-        return {"available": False}
-    out: Dict[str, Any] = {"available": True, "baseline_run": baseline.get("run_name"), "modes": {}}
-    for mode in ("tf",):
-        cur = report.get(f"summary_{mode}") or {}
-        base = baseline.get(f"summary_{mode}") or {}
-        if not cur or not base:
-            continue
-        r2_c, r2_b = cur.get("mean_R2"), base.get("mean_R2")
-        rmse_c, rmse_b = cur.get("mean_RMSE"), base.get("mean_RMSE")
-        out["modes"][mode] = {
-            "mean_R2_current": r2_c,
-            "mean_R2_baseline": r2_b,
-            "mean_R2_delta": (r2_c - r2_b) if r2_c is not None and r2_b is not None else None,
-            "mean_RMSE_current": rmse_c,
-            "mean_RMSE_baseline": rmse_b,
-            "mean_RMSE_delta": (rmse_c - rmse_b) if rmse_c is not None and rmse_b is not None else None,
-            "beats_baseline_RMSE": bool(rmse_c is not None and rmse_b is not None and rmse_c < rmse_b),
-            "beats_baseline_R2": bool(r2_c is not None and r2_b is not None and r2_c > r2_b),
-        }
+        return {"available": False, "infer_mode": infer_mode}
+    if baseline.get("ablation_mode") not in (None, "m0"):
+        return {"available": False, "infer_mode": infer_mode}
+    out: Dict[str, Any] = {
+        "available": True,
+        "infer_mode": infer_mode,
+        "baseline_run": baseline.get("run_name"),
+        "modes": {},
+    }
+    cur = report.get(f"summary_{infer_mode}") or {}
+    base = baseline.get(f"summary_{infer_mode}") or {}
+    if not cur or not base:
+        return out
+    if infer_mode == "rollout":
+        lead_cmp: Dict[str, Any] = {}
+        for lk, c_ld in (cur.get("leads") or {}).items():
+            b_ld = (base.get("leads") or {}).get(lk)
+            if not b_ld:
+                continue
+            rc, rb = c_ld.get("mean_RMSE"), b_ld.get("mean_RMSE")
+            lead_cmp[lk] = {
+                "mean_RMSE_current": rc,
+                "mean_RMSE_baseline": rb,
+                "mean_RMSE_delta": (rc - rb) if rc is not None and rb is not None else None,
+                "beats_baseline_RMSE": bool(rc is not None and rb is not None and rc < rb),
+            }
+        out["modes"]["rollout"] = lead_cmp
+        return out
+
+    r2_c, r2_b = cur.get("mean_R2"), base.get("mean_R2")
+    rmse_c, rmse_b = cur.get("mean_RMSE"), base.get("mean_RMSE")
+    out["modes"][infer_mode] = {
+        "mean_R2_current": r2_c,
+        "mean_R2_baseline": r2_b,
+        "mean_R2_delta": (r2_c - r2_b) if r2_c is not None and r2_b is not None else None,
+        "mean_RMSE_current": rmse_c,
+        "mean_RMSE_baseline": rmse_b,
+        "mean_RMSE_delta": (rmse_c - rmse_b) if rmse_c is not None and rmse_b is not None else None,
+        "beats_baseline_RMSE": bool(rmse_c is not None and rmse_b is not None and rmse_c < rmse_b),
+        "beats_baseline_R2": bool(r2_c is not None and r2_b is not None and r2_c > r2_b),
+    }
     return out
 
 
-def run_evaluation() -> Dict[str, Any]:
+def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
     pred_dir = config.get_predictions_dir(_REPO_ROOT)
     fig_dir = config.get_figures_dir(_REPO_ROOT)
     ckpt_dir = config.get_checkpoint_dir(_REPO_ROOT)
-    report_path = config.get_evaluation_report_path(_REPO_ROOT)
+    report_path = config.get_evaluation_report_path(_REPO_ROOT, infer_mode=infer_mode)
     split = load_dual_split()
     split_raw = json.loads(config.DUAL_SPLIT_JSON.read_text(encoding="utf-8"))
     split["test_in_range"] = list(split_raw.get("test_in_range", []))
@@ -502,7 +608,7 @@ def run_evaluation() -> Dict[str, Any]:
     )
 
     fig_dir.mkdir(parents=True, exist_ok=True)
-    print(f"training_mode={config.training_mode()}")
+    print(f"ablation_mode={config.ablation_mode()} (training_mode={config.training_mode()}), infer_mode={infer_mode}")
     print(f"predictions_dir={pred_dir}")
     print(f"figures_dir={fig_dir}")
     print(f"test_files={test_files}")
@@ -510,7 +616,10 @@ def run_evaluation() -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "model": "transformer_dual_ct",
         "run_name": config.get_run_name(),
+        "ablation_mode": config.ablation_mode(),
         "training_mode": config.training_mode(),
+        "infer_mode": infer_mode,
+        "force_mask_p": float(config.HYPERPARAMS.get("force_mask_p", config.FORCE_MASK_P)),
         "context_len": config.CONTEXT_LEN_FC,
         "pred_len": config.PRED_LEN_FC,
         "infer_stride": config.INFER_STRIDE_FC,
@@ -522,25 +631,25 @@ def run_evaluation() -> Dict[str, Any]:
     }
 
     phys_tf: List[Dict[str, Any]] = []
-    for mode in ("tf",):
+    if infer_mode in ("tf", "cold_start"):
         mode_files: List[Dict[str, Any]] = []
         for fn in test_files:
-            path = pred_dir / f"{fn}_pred_dual_{mode}.npz"
+            path = pred_dir / f"{fn}_pred_dual_{infer_mode}.npz"
             if not path.exists():
                 print(f"跳过（不存在）：{path.name}")
                 continue
             data = _load_npz(path)
             m = _metrics_from_npz(data, force_bounds)
             mode_files.append(m)
-            report["files"][f"{fn}_{mode}"] = m
+            report["files"][f"{fn}_{infer_mode}"] = m
 
             phys_m = _compute_physics_compliance(data)
             if phys_m:
-                report["physics_compliance"][f"{fn}_{mode}"] = phys_m
+                report["physics_compliance"][f"{fn}_{infer_mode}"] = phys_m
 
             mask = np.asarray(data.get("eval_mask", True), dtype=bool).reshape(-1)
             t_valid = np.asarray(data.get("time", np.arange(len(mask))), dtype=np.float64).reshape(-1)[mask]
-            if mode == "tf" and "eps_pred" in data and "T_pred" in data:
+            if infer_mode == "tf" and "eps_pred" in data and "T_pred" in data:
                 eps_v = np.asarray(data["eps_pred"], dtype=np.float64).reshape(-1)[mask]
                 T_v = np.asarray(data["T_pred"], dtype=np.float64).reshape(-1)[mask]
                 t_dot, edot_v = _extract_eps_dot(data, mask, eps_v, t_valid)
@@ -561,18 +670,19 @@ def run_evaluation() -> Dict[str, Any]:
                     }
                 )
 
-            plot_fig4_metrics_single(
-                m, fig_dir / f"dual_fig4_metrics_{fn}_{mode}.png", file_name=fn, infer_mode=mode
-            )
+            if infer_mode == "tf":
+                plot_fig4_metrics_single(
+                    m, fig_dir / f"dual_fig4_metrics_{fn}_{infer_mode}.png", file_name=fn, infer_mode=infer_mode
+                )
             for ch, lbl in (("Fc", "Cutting Force Fc (N)"), ("Ft", "Thrust Force Ft (N)")):
                 plot_single_file_prediction(
                     {
-                        "file_name": f"{fn} {ch} ({mode})",
+                        "file_name": f"{fn} {ch} ({infer_mode})",
                         "pred": np.asarray(data[f"{ch}_pred"])[mask],
                         "target": np.asarray(data[f"{ch}_target"])[mask],
                         "time": t_valid,
                     },
-                    save_path=fig_dir / f"dual_{fn}_{ch}_{mode}.png",
+                    save_path=fig_dir / f"dual_{fn}_{ch}_{infer_mode}.png",
                     force_label=lbl,
                 )
 
@@ -591,18 +701,43 @@ def run_evaluation() -> Dict[str, Any]:
                 chosen = [x for x in mode_files if x.get("file_name") in names]
                 if chosen:
                     summary[label] = _summarize_subset(chosen)
-            report[f"summary_{mode}"] = summary
+            report[f"summary_{infer_mode}"] = summary
+    elif infer_mode == "rollout":
+        roll_files: List[Dict[str, Any]] = []
+        for fn in test_files:
+            path = pred_dir / f"{fn}_pred_dual_rollout.npz"
+            if not path.exists():
+                print(f"跳过（不存在）：{path.name}")
+                continue
+            data = _load_npz(path)
+            m = _metrics_from_rollout_npz(data)
+            roll_files.append(m)
+            report["files"][f"{fn}_rollout"] = m
+
+        if roll_files:
+            summary = _summarize_rollout_subset(roll_files)
+            for label, names in (
+                ("in_range", split.get("test_in_range", [])),
+                ("unseen_depth", split.get("test_unseen_depth", [])),
+            ):
+                chosen = [x for x in roll_files if x.get("file_name") in names]
+                if chosen:
+                    summary[label] = _summarize_rollout_subset(chosen)
+            report["summary_rollout"] = summary
+    else:
+        raise ValueError(f"未知评估模式: {infer_mode!r}")
 
     hist_path = ckpt_dir / "training_history.json"
     if hist_path.exists():
         with open(hist_path, encoding="utf-8") as f:
             history = json.load(f)
-        plot_fig1_loss_curve(
-            history,
-            fig_dir / "dual_fig1_loss_data.png",
-            fig_dir / "dual_fig1_loss_total.png",
-        )
-        plot_fig2_val_accuracy(history, fig_dir / "dual_fig2_val_accuracy.png")
+        if infer_mode == "tf":
+            plot_fig1_loss_curve(
+                history,
+                fig_dir / "dual_fig1_loss_data.png",
+                fig_dir / "dual_fig1_loss_total.png",
+            )
+            plot_fig2_val_accuracy(history, fig_dir / "dual_fig2_val_accuracy.png")
         report["best_metric"] = history.get("best_metric", "data")
         report["best_epoch"] = history.get("best_epoch")
         report["best_val_loss"] = history.get("best_val_loss")
@@ -613,7 +748,9 @@ def run_evaluation() -> Dict[str, Any]:
     else:
         print(f"未找到训练历史：{hist_path}")
 
-    report["baseline_comparison"] = _compare_with_baseline(report, _load_baseline_report())
+    report["baseline_comparison"] = _compare_with_baseline(
+        report, _load_baseline_report(infer_mode), infer_mode=infer_mode
+    )
 
     for pd in phys_tf:
         fn = pd.get("file_name", "unknown")
@@ -624,45 +761,87 @@ def run_evaluation() -> Dict[str, Any]:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
     print(f"\n报告已保存：{report_path}")
-    s = report.get("summary_tf")
-    if s:
+    s = report.get(f"summary_{infer_mode}")
+    if s and infer_mode in ("tf", "cold_start"):
+        extra_all = ""
+        if infer_mode == "cold_start":
+            extra_all = (
+                f" | centered(Fc={_fmt(s.get('mean_centered_RMSE_Fc'))}, Ft={_fmt(s.get('mean_centered_RMSE_Ft'))}) "
+                f"| bias(Fc={_fmt(s.get('mean_bias_Fc'))}, Ft={_fmt(s.get('mean_bias_Ft'))}) "
+                f"| prior RMSE(Fc={_fmt(s.get('mean_prior_RMSE_Fc'))}, Ft={_fmt(s.get('mean_prior_RMSE_Ft'))})"
+            )
         print(
-            f"  [tf 全体] mean RMSE={_fmt(s.get('mean_RMSE'))} N "
+            f"  [{infer_mode} 全体] mean RMSE={_fmt(s.get('mean_RMSE'))} N "
             f"(Fc={_fmt(s.get('mean_RMSE_Fc'))}, Ft={_fmt(s.get('mean_RMSE_Ft'))}) | "
-            f"mean R²={_fmt(s.get('mean_R2'))} (Fc={_fmt(s.get('mean_R2_Fc'))}, Ft={_fmt(s.get('mean_R2_Ft'))})"
+            f"mean R²={_fmt(s.get('mean_R2'))} (Fc={_fmt(s.get('mean_R2_Fc'))}, Ft={_fmt(s.get('mean_R2_Ft'))}){extra_all}"
         )
         for label, title in (("in_range", "切深 1–5 μm"), ("unseen_depth", "切深 6–7 μm")):
             sub = s.get(label)
             if sub:
-                print(
-                    f"  [tf {title}] RMSE={_fmt(sub.get('mean_RMSE'))} N "
-                    f"(Fc={_fmt(sub.get('mean_RMSE_Fc'))}, Ft={_fmt(sub.get('mean_RMSE_Ft'))}, "
-                    f"persist={_fmt(sub.get('mean_persist_RMSE_h005'))})"
-                )
+                if infer_mode == "cold_start":
+                    print(
+                        f"  [{infer_mode} {title}] RMSE Fc={_fmt(sub.get('mean_RMSE_Fc'))} Ft={_fmt(sub.get('mean_RMSE_Ft'))} N | "
+                        f"centered Fc={_fmt(sub.get('mean_centered_RMSE_Fc'))} Ft={_fmt(sub.get('mean_centered_RMSE_Ft'))} | "
+                        f"prior Fc={_fmt(sub.get('mean_prior_RMSE_Fc'))} Ft={_fmt(sub.get('mean_prior_RMSE_Ft'))} N"
+                    )
+                else:
+                    print(
+                        f"  [{infer_mode} {title}] RMSE={_fmt(sub.get('mean_RMSE'))} N "
+                        f"(Fc={_fmt(sub.get('mean_RMSE_Fc'))}, Ft={_fmt(sub.get('mean_RMSE_Ft'))}, "
+                        f"persist={_fmt(sub.get('mean_persist_RMSE_h005'))})"
+                    )
+    elif s and infer_mode == "rollout":
+        for subset_label, title, block in (
+            ("all", "全体", s),
+            ("in_range", "切深 1–5 μm", s.get("in_range")),
+            ("unseen_depth", "切深 6–7 μm", s.get("unseen_depth")),
+        ):
+            if not block:
+                continue
+            lead_txt = " | ".join(
+                f"{lk}: Fc={_fmt(lv.get('mean_RMSE_Fc'))} Ft={_fmt(lv.get('mean_RMSE_Ft'))} "
+                f"(anc={_fmt(lv.get('mean_persist_anchor_RMSE_Fc'))}/{_fmt(lv.get('mean_persist_anchor_RMSE_Ft'))})"
+                for lk, lv in (block.get("leads") or {}).items()
+            )
+            print(f"  [rollout {title}] {lead_txt}")
+
     bc = report.get("baseline_comparison", {})
     if bc.get("available"):
-        for mode, bm in bc.get("modes", {}).items():
+        bm = bc.get("modes", {}).get(infer_mode)
+        if infer_mode == "rollout" and isinstance(bm, dict):
+            delta_txt = " | ".join(
+                f"{lk}: ΔRMSE={_fmt(v.get('mean_RMSE_delta'))}" for lk, v in bm.items()
+            )
+            print(f"  [vs M0 rollout] {delta_txt}")
+        elif isinstance(bm, dict):
             print(
-                f"  [vs data_driven {mode}] ΔRMSE={_fmt(bm.get('mean_RMSE_delta'))} | "
+                f"  [vs M0 {infer_mode}] ΔRMSE={_fmt(bm.get('mean_RMSE_delta'))} | "
                 f"ΔR²={_fmt(bm.get('mean_R2_delta'))}"
             )
     else:
-        print("  [vs data_driven] 尚未有 dual data_driven 报告（可先训/评对照组）")
+        print(f"  [vs M0 {infer_mode}] 尚未有同模式 M0 报告（可先训/评 M0 对照组）")
     return report
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="双速率 c/t Dual 评估")
-    parser.add_argument("--training-mode", choices=["data_driven", "physics_guided"], default=None)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"], default=None)
+    group.add_argument("--training-mode", choices=["data_driven", "physics_guided"], default=None)
+    parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     args = parser.parse_args()
-    if args.training_mode:
-        config.set_training_mode(args.training_mode)
+    if args.ablation_mode is not None or args.training_mode is not None:
+        config.set_ablation_mode(
+            config.resolve_ablation_mode(
+                training_mode=args.training_mode, ablation_mode=args.ablation_mode
+            )
+        )
     if sys.platform == "win32":
         try:
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
-    run_evaluation()
+    run_evaluation(infer_mode=args.mode)
 
 
 if __name__ == "__main__":

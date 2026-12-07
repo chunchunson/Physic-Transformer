@@ -18,6 +18,8 @@
     "alpha_0_rad": 0,
     "r_e_um": 500,
     "r_e_m": 0.0005,
+    "workpiece_diameter_mm": 2.9,
+    "workpiece_diameter_m": 0.0029,
     "alpha_t_rule": "alpha_t = alpha_p (chip thickness = depth of cut)"
   },
   "volume_fractions": {
@@ -58,7 +60,6 @@
   },
   "computed_C1_C2": {
     "C1_formula": "C1 = a + k / sqrt(d)",
-    "C1_MPa": 135127.80055715612,
     "C2_formula": "C2 = B * (1 - ln(epsilon_dot) / ln(D0))^n1 (with truncation protection)",
     "C2_note": "C2 depends on strain rate, computed dynamically"
   },

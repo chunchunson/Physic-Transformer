@@ -11,12 +11,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import config
+import formulas
 
 
 class ForcePatchTokenizer(nn.Module):
-    def __init__(self, patch_size: int, width: int, cond_dim: int):
+    def __init__(self, patch_size: int, width: int, cond_dim: int, in_channels: int = 3):
         super().__init__()
-        self.patch_conv = nn.Conv1d(3, width, kernel_size=patch_size, stride=patch_size)
+        self.patch_conv = nn.Conv1d(in_channels, width, kernel_size=patch_size, stride=patch_size)
         self.local_conv = nn.Conv1d(width, width, kernel_size=3, padding=1)
         self.cond_proj = nn.Linear(cond_dim, width)
         self.norm = nn.LayerNorm(width)
@@ -60,8 +61,17 @@ class LocalGatedVibFusion(nn.Module):
 
 
 class PINN_Transformer_Dual(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, ablation_mode: str | None = None) -> None:
         super().__init__()
+        spec = config.get_ablation_spec(ablation_mode)
+        self.ablation_mode = spec["ablation_mode"]
+        self.pe_kind = spec["pe_kind"]
+        self.anchor_kind = spec["anchor_kind"]
+        self.force_in_channels = spec["force_in_channels"]
+        self.use_phys_ctx = spec["use_phys_ctx"]
+        self.use_phys_heads = spec["use_phys_heads"]
+        self.use_prior_discrepancy = spec["use_prior_discrepancy"]
+        self.cold_anchor_kind = spec["cold_anchor_kind"]
         self.arch_name = str(config.MODEL_ARCH)
         self.context_len = int(config.CONTEXT_LEN_FC)
         self.pred_len = int(config.PRED_LEN_FC)
@@ -82,8 +92,10 @@ class PINN_Transformer_Dual(nn.Module):
 
         phase_dim = 2 * self.spindle_harmonics + 1
         dropout = float(config.HYPERPARAMS.get("dropout", 0.1))
-        self.force_patch_c = ForcePatchTokenizer(self.patch_size, self.d_branch, 4 + phase_dim)
-        self.force_patch_t = ForcePatchTokenizer(self.patch_size, self.d_branch, 4 + phase_dim)
+        self.force_patch_c = ForcePatchTokenizer(self.patch_size, self.d_branch, 4 + phase_dim,
+                                                 in_channels=self.force_in_channels)
+        self.force_patch_t = ForcePatchTokenizer(self.patch_size, self.d_branch, 4 + phase_dim,
+                                                 in_channels=self.force_in_channels)
         self.vib_patch_c = VibPatchTokenizer(self.patch_size, self.vib_ratio, self.d_branch)
         self.vib_patch_t = VibPatchTokenizer(self.patch_size, self.vib_ratio, self.d_branch)
         self.vib_fusion_c = LocalGatedVibFusion(self.d_branch, dropout)
@@ -117,18 +129,13 @@ class PINN_Transformer_Dual(nn.Module):
             nn.GELU(),
             nn.Linear(self.d_branch, 1),
             nn.Sigmoid(),
-        )
+        ) if self.use_phys_heads else None
         self.head_t = nn.Sequential(
             nn.Linear(self.d_model, self.d_branch),
             nn.GELU(),
             nn.Linear(self.d_branch, 1),
             nn.Sigmoid(),
-        )
-        self.head_edot = nn.Sequential(
-            nn.Linear(self.d_model + 2, self.d_branch),
-            nn.GELU(),
-            nn.Linear(self.d_branch, 1),
-        )
+        ) if self.use_phys_heads else None
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -145,6 +152,15 @@ class PINN_Transformer_Dual(nn.Module):
     def _phase_time_features(self, batch: dict, rel_steps_1d: torch.Tensor) -> torch.Tensor:
         force = batch["force_ctx"]
         device = force.device
+        if self.pe_kind == "sinusoidal":
+            steps = rel_steps_1d.to(device=device, dtype=torch.float32)
+            pos = steps / float(self.patch_size)
+            k = torch.arange(self.spindle_harmonics, device=device, dtype=torch.float32)
+            inv_freq = 10000.0 ** (-2.0 * k / float(2 * self.spindle_harmonics))
+            angles = pos.unsqueeze(-1) * inv_freq
+            harmonics = torch.stack([angles.sin(), angles.cos()], dim=-1).flatten(-2)
+            rel_time = (steps / float(self.context_len)).unsqueeze(-1)
+            return torch.cat([harmonics, rel_time], dim=-1).unsqueeze(0).expand(force.size(0), -1, -1).to(force.dtype)
 
         def positive_scalar(key: str, fallback: float) -> torch.Tensor:
             value = batch.get(key)
@@ -172,33 +188,67 @@ class PINN_Transformer_Dual(nn.Module):
         ], dim=-1)
         return torch.cat([scalars[:, None, :].expand(-1, steps.numel(), -1), phase_time], dim=-1)
 
-    def _encode_memory(self, batch: dict, anchor: torch.Tensor | None = None) -> torch.Tensor:
+    def _resolve_force_state(self, batch: dict):
+        force_ctx = batch["force_ctx"]
+        bs = force_ctx.size(0)
+        device, dtype = force_ctx.device, force_ctx.dtype
+        fv = batch.get("force_valid")
+        if fv is None:
+            fv = torch.ones((bs, 1, 1), device=device, dtype=torch.bool)
+        else:
+            fv = torch.as_tensor(fv, device=device, dtype=torch.bool).reshape(bs, 1, 1)
+
+        if batch.get("anchor_override") is not None:
+            anchor_obs = torch.as_tensor(batch["anchor_override"], device=device, dtype=dtype).reshape(bs, 1, 2)
+        elif self.anchor_kind == "window_mean":
+            anchor_obs = force_ctx.mean(dim=1, keepdim=True)
+        else:
+            anchor_obs = self._compute_anchor(batch)
+        if self.cold_anchor_kind == "physics_prior":
+            if batch.get("P_mech_norm") is None:
+                raise ValueError("P_mech_norm is required for the physics prior anchor")
+            anchor_cold = torch.as_tensor(batch["P_mech_norm"], device=device, dtype=dtype).reshape(bs, 1, 2)
+        else:
+            anchor_cold = torch.zeros_like(anchor_obs)
+
+        effective_anchor = torch.where(fv, anchor_obs, anchor_cold)
+        force_ctx_rel = torch.where(fv, force_ctx - effective_anchor, torch.zeros_like(force_ctx))
+        last_rel = torch.where(fv, force_ctx[:, -1:, :] - effective_anchor, torch.zeros_like(effective_anchor))
+        return effective_anchor, force_ctx_rel, last_rel, fv
+
+    def _encode_memory(self, batch: dict, anchor: torch.Tensor | None = None,
+                       force_ctx_rel: torch.Tensor | None = None) -> torch.Tensor:
         force_ctx, vib_ctx = batch["force_ctx"], batch["vib_ctx"]
         if force_ctx.ndim != 3 or force_ctx.shape[1:] != (self.context_len, 2):
             raise ValueError(f"Expected force_ctx [B, {self.context_len}, 2], got {force_ctx.shape}")
         vib_len = self.context_len * self.vib_ratio
         if vib_ctx.shape != (force_ctx.size(0), vib_len, 2):
             raise ValueError(f"Expected vib_ctx [B, {vib_len}, 2], got {vib_ctx.shape}")
-        if anchor is None:
-            anchor = self._compute_anchor(batch)
-        force_ctx_rel = force_ctx - anchor
-        eps = batch.get("eps_ctx")
-        temp = batch.get("T_ctx")
-        if eps is None:
-            eps = torch.full_like(force_ctx[:, :, 0], 0.5)
-        if temp is None:
-            temp = torch.full_like(force_ctx[:, :, 0], 0.5)
+        if anchor is None or force_ctx_rel is None:
+            anchor, force_ctx_rel, _, _ = self._resolve_force_state(batch)
+        if self.force_in_channels == 1:
+            seq_c = force_ctx_rel[:, :, 0:1].transpose(1, 2)
+            seq_t = force_ctx_rel[:, :, 1:2].transpose(1, 2)
+        else:
+            eps = batch.get("eps_ctx")
+            temp = batch.get("T_ctx")
+            if eps is None:
+                eps = torch.full_like(force_ctx[:, :, 0], 0.5)
+            if temp is None:
+                temp = torch.full_like(force_ctx[:, :, 0], 0.5)
+            seq_c = torch.stack([force_ctx_rel[:, :, 0], eps, temp], dim=1)
+            seq_t = torch.stack([force_ctx_rel[:, :, 1], eps, temp], dim=1)
 
         indices = torch.arange(self.n_ctx_patches, device=force_ctx.device)
         steps = (indices + 0.5) * self.patch_size - self.context_len
         cond = self._patch_conditions(batch, steps)
         patch_anchor = anchor.expand(-1, self.n_ctx_patches, -1)
         h_c = self.force_patch_c(
-            torch.stack([force_ctx_rel[:, :, 0], eps, temp], dim=1),
+            seq_c,
             torch.cat([patch_anchor[:, :, :1], cond], dim=-1),
         )
         h_t = self.force_patch_t(
-            torch.stack([force_ctx_rel[:, :, 1], eps, temp], dim=1),
+            seq_t,
             torch.cat([patch_anchor[:, :, 1:], cond], dim=-1),
         )
         h_c = self.vib_fusion_c(h_c, self.vib_patch_c(vib_ctx[:, :, :1]))
@@ -232,42 +282,51 @@ class PINN_Transformer_Dual(nn.Module):
         return (trailing_force.sum(dim=1, keepdim=True, dtype=calc_dtype)
                 / rev_pts[:, None, None]).to(force_ctx.dtype)
 
+    def _resolve_edot_kin(self, batch: dict, device, dtype) -> torch.Tensor:
+        if batch.get("edot_kin") is not None:
+            return torch.as_tensor(batch["edot_kin"], device=device, dtype=dtype).reshape(-1)
+        return formulas.kinematic_strain_rate(
+            batch["n_rpm"].reshape(-1), batch["alpha_p_um"].reshape(-1)
+        ).to(device=device, dtype=dtype)
+
     def forward(
         self,
         batch: dict,
         tf_ratio: float = 1.0,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         del tf_ratio
-        anchor = self._compute_anchor(batch)
-        memory = self._encode_memory(batch, anchor)
-        last_rel = batch["force_ctx"][:, -1:, :] - anchor
+        effective_anchor, force_ctx_rel, last_rel, _ = self._resolve_force_state(batch)
+        memory = self._encode_memory(batch, effective_anchor, force_ctx_rel)
+        decoder_anchor = effective_anchor
+        if self.use_prior_discrepancy:
+            if batch.get("P_mech_norm") is None:
+                raise ValueError("P_mech_norm is required for the decoder prior discrepancy")
+            p_mech = torch.as_tensor(batch["P_mech_norm"], device=memory.device, dtype=effective_anchor.dtype)
+            decoder_anchor = effective_anchor - p_mech.reshape_as(effective_anchor)
         steps = (torch.arange(self.n_pred_patches, device=memory.device) + 1) * self.patch_size
-        endpoints = torch.cat([last_rel, anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
+        endpoints = torch.cat([last_rel, decoder_anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
         queries = torch.cat([endpoints, self._patch_conditions(batch, steps)], dim=-1)
         y = self.norm(self.force_decoder(self.tgt_embed(queries), memory))
 
         knots = torch.cat([last_rel, self.head_force(y)], dim=1)
         force_delta = F.interpolate(knots.transpose(1, 2), size=self.pred_len + 1,
                                     mode="linear", align_corners=True).transpose(1, 2)[:, 1:, :]
-        force_pred = anchor + force_delta
+        force_pred = effective_anchor + force_delta
+        if not self.use_phys_heads:
+            return force_pred, None, None, None
         eps_pred = F.interpolate(self.head_eps(y).transpose(1, 2), size=self.pred_len,
                                  mode="linear", align_corners=False).squeeze(1)
         T_pred = F.interpolate(self.head_t(y).transpose(1, 2), size=self.pred_len,
                                mode="linear", align_corners=False).squeeze(1)
 
-        pooled = torch.cat([memory.mean(dim=1), anchor.squeeze(1)], dim=-1)
-        unit = torch.sigmoid(self.head_edot(pooled).squeeze(-1))
-        log_min = math.log(float(config.EPS_DOT_MIN))
-        log_max = math.log(float(config.EPS_DOT_MAX))
-        epsilon_dot = torch.exp(log_min + unit * (log_max - log_min))
-        return force_pred, eps_pred, T_pred, epsilon_dot
+        return force_pred, eps_pred, T_pred, self._resolve_edot_kin(batch, force_pred.device, force_pred.dtype)
 
     @torch.no_grad()
     def predict_block(
         self,
         batch: dict,
         mode: str = "tf",
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if mode != "tf":
             raise ValueError(f"只支持 mode=tf，收到 mode={mode}")
         return self.forward(batch)
@@ -287,8 +346,8 @@ def _smoke() -> None:
     force, eps, T, edot = model(batch, tf_ratio=1.0)
     print(
         f"params={count_parameters(model):,} | "
-        f"force={tuple(force.shape)} eps={tuple(eps.shape)} T={tuple(T.shape)} "
-        f"edot={tuple(edot.shape)} | "
+        f"force={tuple(force.shape)} eps={None if eps is None else tuple(eps.shape)} "
+        f"T={None if T is None else tuple(T.shape)} edot={None if edot is None else tuple(edot.shape)} | "
         f"vib={tuple(batch['vib_ctx'].shape)}"
     )
     assert force.shape == batch["force_tgt"].shape
