@@ -70,8 +70,6 @@ class PINN_Transformer_Dual(nn.Module):
         self.force_in_channels = spec["force_in_channels"]
         self.use_phys_ctx = spec["use_phys_ctx"]
         self.use_phys_heads = spec["use_phys_heads"]
-        self.use_prior_discrepancy = spec["use_prior_discrepancy"]
-        self.cold_anchor_kind = spec["cold_anchor_kind"]
         self.arch_name = str(config.MODEL_ARCH)
         self.context_len = int(config.CONTEXT_LEN_FC)
         self.pred_len = int(config.PRED_LEN_FC)
@@ -204,14 +202,7 @@ class PINN_Transformer_Dual(nn.Module):
             anchor_obs = force_ctx.mean(dim=1, keepdim=True)
         else:
             anchor_obs = self._compute_anchor(batch)
-        if self.cold_anchor_kind == "physics_prior":
-            if batch.get("P_mech_norm") is None:
-                raise ValueError("P_mech_norm is required for the physics prior anchor")
-            anchor_cold = torch.as_tensor(batch["P_mech_norm"], device=device, dtype=dtype).reshape(bs, 1, 2)
-        else:
-            anchor_cold = torch.zeros_like(anchor_obs)
-
-        effective_anchor = torch.where(fv, anchor_obs, anchor_cold)
+        effective_anchor = torch.where(fv, anchor_obs, torch.zeros_like(anchor_obs))
         force_ctx_rel = torch.where(fv, force_ctx - effective_anchor, torch.zeros_like(force_ctx))
         last_rel = torch.where(fv, force_ctx[:, -1:, :] - effective_anchor, torch.zeros_like(effective_anchor))
         return effective_anchor, force_ctx_rel, last_rel, fv
@@ -297,14 +288,8 @@ class PINN_Transformer_Dual(nn.Module):
         del tf_ratio
         effective_anchor, force_ctx_rel, last_rel, _ = self._resolve_force_state(batch)
         memory = self._encode_memory(batch, effective_anchor, force_ctx_rel)
-        decoder_anchor = effective_anchor
-        if self.use_prior_discrepancy:
-            if batch.get("P_mech_norm") is None:
-                raise ValueError("P_mech_norm is required for the decoder prior discrepancy")
-            p_mech = torch.as_tensor(batch["P_mech_norm"], device=memory.device, dtype=effective_anchor.dtype)
-            decoder_anchor = effective_anchor - p_mech.reshape_as(effective_anchor)
         steps = (torch.arange(self.n_pred_patches, device=memory.device) + 1) * self.patch_size
-        endpoints = torch.cat([last_rel, decoder_anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
+        endpoints = torch.cat([last_rel, effective_anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
         queries = torch.cat([endpoints, self._patch_conditions(batch, steps)], dim=-1)
         y = self.norm(self.force_decoder(self.tgt_embed(queries), memory))
 

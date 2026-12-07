@@ -379,7 +379,7 @@ def train(*, skip_diagnose: bool = False) -> None:
     force_mask_p = float(config.HYPERPARAMS.get("force_mask_p", config.FORCE_MASK_P))
     physics_model = config.HYPERPARAMS.get("physics_force_model", config.PHYSICS_FORCE_MODEL)
     calibration = None
-    if physics_model == "micro_turning_dual" and (spec["use_phys_loss"] or spec["use_prior_discrepancy"]):
+    if physics_model == "micro_turning_dual" and spec["use_phys_loss"]:
         calibration = config.get_dual_physics_calibration()
     elif spec["use_phys_loss"]:
         calibration = config.get_physics_calibration()
@@ -430,7 +430,7 @@ def train(*, skip_diagnose: bool = False) -> None:
             "pred_len": config.PRED_LEN_FC,
             "slide_step": config.TRAIN_SLIDE_STEP_FC,
             "infer_stride": config.INFER_STRIDE_FC,
-            "decoder_mode": "residual_design_c",
+            "decoder_mode": "residual_anchor",
             "arch": config.MODEL_ARCH,
             "patch_size_fc": config.PATCH_SIZE_FC,
             "spindle_harmonics": config.SPINDLE_HARMONICS,
@@ -714,7 +714,7 @@ def train(*, skip_diagnose: bool = False) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 训练")
     modes_group = parser.add_mutually_exclusive_group()
-    modes_group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"], default=None)
+    modes_group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS), default=None)
     modes_group.add_argument(
         "--training-mode",
         choices=["data_driven", "physics_guided", "both"],
@@ -732,7 +732,7 @@ if __name__ == "__main__":
     if args.ablation_mode is not None:
         modes = [args.ablation_mode]
     elif args.training_mode in (None, "both"):
-        modes = ["m0", "m3"]
+        modes = ["m0", "m2"]
     else:
         modes = [config.resolve_ablation_mode(training_mode=args.training_mode)]
     try:

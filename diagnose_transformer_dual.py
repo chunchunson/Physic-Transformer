@@ -282,16 +282,6 @@ def check_model_logic(model, batch: dict) -> List[Check]:
     out.append(_check("phase_rpm_response", rpm_diff == 0.0 if fixed_index else rpm_diff > 1e-6,
                       f"归一化工况固定，转速改变后预测最大差 {rpm_diff:.3e}"))
 
-    prior = b0.get("P_mech_norm")
-    if prior is None:
-        prior = torch.zeros_like(force_ctx[:, 0, :])
-    prior_probe = {**b0, "force_valid": warm, "P_mech_norm": prior}
-    prior_ref = model(prior_probe)[0]
-    prior_pred = model({**prior_probe, "P_mech_norm": prior + 0.5})[0]
-    prior_diff = (prior_ref - prior_pred).abs().max().item()
-    out.append(_check("prior_coupling", prior_diff > 1e-6 if model.use_prior_discrepancy else prior_diff == 0.0,
-                      f"先验改变后预测最大差 {prior_diff:.3e}"))
-
     cold = {**b0, "force_valid": torch.zeros_like(warm)}
     cold_shifted = {**cold, "force_ctx": force_ctx + 1.23}
     cold_diff = (model(cold)[0] - model(cold_shifted)[0]).abs().max().item()
@@ -561,7 +551,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 诊断")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"])
+    group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS))
     group.add_argument("--training-mode", choices=["data_driven", "physics_guided"])
     args = parser.parse_args()
     config.set_ablation_mode(config.resolve_ablation_mode(

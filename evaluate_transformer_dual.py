@@ -826,7 +826,7 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="双速率 c/t Dual 评估")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"], default=None)
+    group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS), default=None)
     group.add_argument("--training-mode", choices=["data_driven", "physics_guided"], default=None)
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     args = parser.parse_args()

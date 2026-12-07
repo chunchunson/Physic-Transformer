@@ -10,6 +10,21 @@
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-07
+
+### 变更
+
+- `FORCE_MASK_P` 从 `0.15` 调至 `0.0`，默认关闭训练期随机整窗力屏蔽。
+- `LAMBDA_PHYSICS` 从 `0.002` 调至 `0.0002`，将双分量物理损失的加权量级回调至与 v1 相当。
+- **破坏性变更**。检查点改用 `decoder_mode = 'residual_anchor'`，`DUAL_SCHEMA_VERSION` 仍为 `2`。预测拒绝旧的 `residual_design_c` 检查点。
+- 默认运行名和评估报告去掉 `_mask0p15`，M2 的物理权重后缀改为 `_lp0p0002`。
+- 默认档位和 `--training-mode physics_guided` 均指向 M2。无参训练依次运行 M0 与 M2。
+
+### 移除
+
+- 移除 M3 档位，消融精简为 M0 → M1 → M2。
+- 移除 Design C 解码器先验偏差覆写（`effective_anchor - P_mech_norm`）、`ABLATION_SPECS` 中的 `use_prior_discrepancy` 和 `cold_anchor_kind` 字段，以及开训诊断中的 `prior_coupling` 探针。
+
 ## [2.0.0] - 2026-12-06
 
 提交 `b001623`。四档消融框架与双分量微车削物理模型。
@@ -98,7 +113,9 @@
 
 - 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
 
-[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/b001623...HEAD
+<!-- v2.0.1 的比较链接以发布标签为端点。 -->
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/chunchunson/Physic-Transformer/compare/b001623...v2.0.1
 [2.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/cc6a797...b001623
 [1.4.0]: https://github.com/chunchunson/Physic-Transformer/compare/adb7529...cc6a797
 [1.3.0]: https://github.com/chunchunson/Physic-Transformer/compare/9ab7801...adb7529

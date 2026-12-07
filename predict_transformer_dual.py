@@ -119,12 +119,12 @@ class DualPredictor:
         if schema_ver != config.DUAL_SCHEMA_VERSION:
             raise ValueError(
                 f"checkpoint dual.schema_version={schema_ver!r}，期望 {config.DUAL_SCHEMA_VERSION!r}；"
-                "疑似旧版权重，请用当前 M0–M3 版本重新训练后再预测"
+                "疑似旧版权重，请用当前 M0–M2 版本重新训练后再预测"
             )
         decoder_mode = dual_meta.get("decoder_mode")
-        if decoder_mode != "residual_design_c":
+        if decoder_mode != "residual_anchor":
             raise ValueError(
-                f"checkpoint dual.decoder_mode={decoder_mode!r}，期望 'residual_design_c'"
+                f"checkpoint dual.decoder_mode={decoder_mode!r}，期望 'residual_anchor'"
             )
         ckpt_ablation = dual_meta.get("ablation_mode")
         if ckpt_ablation not in config.ABLATION_SPECS:
@@ -136,16 +136,15 @@ class DualPredictor:
 
         spec = config.get_ablation_spec(ckpt_ablation)
         for key in (
-            "pe_kind", "anchor_kind", "cold_anchor_kind",
+            "pe_kind", "anchor_kind",
             "force_in_channels", "use_phys_ctx", "use_phys_heads",
-            "use_prior_discrepancy",
         ):
             if key in dual_meta and dual_meta[key] != spec[key]:
                 raise ValueError(
                     f"checkpoint dual.{key}={dual_meta[key]!r} 与 {ckpt_ablation} 规范 {spec[key]!r} 不一致"
                 )
 
-        if spec["use_phys_loss"] or spec["use_prior_discrepancy"]:
+        if spec["use_phys_loss"]:
             cal = dual_meta.get("physics_calibration")
             if not isinstance(cal, dict) or not all(
                 k in cal for k in ("c_s_fc", "k_p_fc", "c_s_ft", "k_p_ft")
@@ -323,7 +322,7 @@ class DualPredictor:
         n_rpm: float,
         fs_fc: float,
     ) -> tuple[torch.Tensor, int]:
-        """按档位规范计算起点实测锚点（M0: 150ms 均值；M1–M3: 尾段 1 圈均值，超长截断到 1500）。"""
+        """按档位规范计算起点实测锚点（M0: 150ms 均值；M1–M2: 尾段 1 圈均值，超长截断到 1500）。"""
         ctx_t = torch.from_numpy(np.asarray(ctx_force_norm, dtype=np.float32)).unsqueeze(0).to(self.device)
         if self.model.anchor_kind == "window_mean":
             return ctx_t.mean(dim=1, keepdim=True), int(self.cl)
@@ -794,7 +793,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 预测")
     parser.add_argument("--checkpoint", type=str, default=None)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--ablation-mode", choices=["m0", "m1", "m2", "m3"], default=None)
+    group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS), default=None)
     group.add_argument("--training-mode", choices=["data_driven", "physics_guided"], default=None)
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     parser.add_argument("--split", choices=["val", "test"], default="test")

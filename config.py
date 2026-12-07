@@ -114,7 +114,7 @@ VIB_RATIO_MODEL: int = 2
 # 物理损失固定权重，从第 1 轮起不变。data_driven 不受影响。
 # 上次原始 L_physics≈1.24、L_data≈2e-4～3e-4。λ=0.15 会把物理项放大到数据项的几千倍。
 # 2e-4 使加权物理项和数据项同量级；应变、温度原始损失已经很小，λ=0.01 只作轻约束。
-LAMBDA_PHYSICS: float = 0.002
+LAMBDA_PHYSICS: float = 0.0002
 LAMBDA_STRAIN: float = 0.001
 LAMBDA_TEMP: float = 0.0001
 PHYSICS_FIXED_WEIGHTS: bool = True
@@ -139,37 +139,28 @@ LOSS_WEIGHT_FT: float = 0.5
 # ---------------------------------------------------------------------------
 
 DUAL_SCHEMA_VERSION: int = 2
-FORCE_MASK_P: float = 0.15
+FORCE_MASK_P: float = 0.0
 ABLATION_SPECS: dict[str, dict] = {
     "m0": {
         "ablation_mode": "m0", "training_mode": "data_driven",
         "pe_kind": "sinusoidal", "anchor_kind": "window_mean", "force_in_channels": 1,
         "use_phys_ctx": False, "use_phys_heads": False, "use_phys_loss": False,
-        "use_prior_discrepancy": False, "cold_anchor_kind": "zero",
     },
     "m1": {
         "ablation_mode": "m1", "training_mode": "data_driven",
         "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 1,
         "use_phys_ctx": False, "use_phys_heads": False, "use_phys_loss": False,
-        "use_prior_discrepancy": False, "cold_anchor_kind": "zero",
     },
     "m2": {
         "ablation_mode": "m2", "training_mode": "physics_guided",
         "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 3,
         "use_phys_ctx": True, "use_phys_heads": True, "use_phys_loss": True,
-        "use_prior_discrepancy": False, "cold_anchor_kind": "zero",
-    },
-    "m3": {
-        "ablation_mode": "m3", "training_mode": "physics_guided",
-        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 3,
-        "use_phys_ctx": True, "use_phys_heads": True, "use_phys_loss": True,
-        "use_prior_discrepancy": True, "cold_anchor_kind": "physics_prior",
     },
 }
 
 HYPERPARAMS = {
     "training_mode": "physics_guided",
-    "ablation_mode": "m3",
+    "ablation_mode": "m2",
     "force_mask_p": FORCE_MASK_P,
     "model_arch": MODEL_ARCH,
     "patch_size_fc": PATCH_SIZE_FC,
@@ -330,7 +321,7 @@ def training_mode() -> str:
 
 
 def ablation_mode() -> str:
-    return str(HYPERPARAMS.get("ablation_mode", "m3")).lower()
+    return str(HYPERPARAMS.get("ablation_mode", "m2")).lower()
 
 
 def resolve_ablation_mode(
@@ -340,9 +331,9 @@ def resolve_ablation_mode(
         raise ValueError("不能同时指定 training_mode 和 ablation_mode")
     mode = ablation_mode if ablation_mode is not None else training_mode
     if mode is None:
-        return str(HYPERPARAMS.get("ablation_mode", "m3")).lower()
+        return str(HYPERPARAMS.get("ablation_mode", "m2")).lower()
     mode = mode.lower()
-    mode = {"data_driven": "m0", "physics_guided": "m3"}.get(mode, mode)
+    mode = {"data_driven": "m0", "physics_guided": "m2"}.get(mode, mode)
     if mode not in ABLATION_SPECS:
         raise ValueError(f"未知的 ablation_mode: {mode}")
     return mode
@@ -361,7 +352,7 @@ def set_ablation_mode(mode: str) -> None:
 def set_training_mode(mode: str) -> None:
     if mode not in ("data_driven", "physics_guided"):
         raise ValueError(f"training_mode 须为 data_driven 或 physics_guided，收到: {mode}")
-    set_ablation_mode("m0" if mode == "data_driven" else "m3")
+    set_ablation_mode("m0" if mode == "data_driven" else "m2")
 
 
 def get_selection_metric(mode: str | None = None) -> str:
