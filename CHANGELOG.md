@@ -1,0 +1,107 @@
+# 变更日志
+
+本文件记录项目的重要变更。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)。
+
+- **MAJOR** 用于不兼容的数据 schema、检查点或 API 变更。
+- **MINOR** 用于向后兼容的新消融档位或评估能力。
+- **PATCH** 用于向后兼容的缺陷修复或超参数微调。
+
+发布时可使用 `vMAJOR.MINOR.PATCH` 形式的 Git 附注标签，例如 `git tag -a v2.0.0 -m "v2.0.0"`。以下历史版本按对应提交回溯。
+
+## [Unreleased]
+
+## [2.0.0] - 2026-12-06
+
+提交 `b001623`。四档消融框架与双分量微车削物理模型。
+
+### 变更
+
+- **破坏性变更**。检查点使用 `DUAL_SCHEMA_VERSION = 2` 和 `decoder_mode = 'residual_design_c'`。预测严格校验元数据和权重，拒绝 v1、未版本化检查点及与 CLI 档位不一致的检查点。
+- **破坏性变更**。运行名改为 `transformer_dual_v2_{am}_c1500p50_r2_mask0p15[_lp0p002]`，评估报告改为 `transformer_evaluation_report_dual_v2_{am}_p50_mask0p15[_lp0p002][_{cold_start|rollout}].json`。`{am}` 为 `m0`–`m3`，物理权重后缀用于 M2/M3。
+- `CONSTANTS_FILE` 在 `Dataset/PINN_constants.json` 缺失时回退至仓库根目录。`get_dual_physics_calibration()` 独立提供双分量系数，旧 `physics_calibration_train.json` 仅供合力标定。
+
+### 新增
+
+- M0 Pure Black-Box、M1 + Spindle Kinematics、M2 + Soft Dual-Component Physics、M3 Full Phy / Design C。M0 与 M1、M2 与 M3 分别保持参数量相同。M3 解码器查询使用先验偏差 `effective_anchor - P_mech_norm`。
+- 无新增可训练参数的运动学应变率 `edot_kin = Vs/(sqrt(3)*Le)`。`PINN_constants.json` 增加工件直径 `D = 2.9 mm`。
+- 四参数双分量模型 `formula_1_micro_turning_dual`，内置标定默认值为 `c_s_fc = 0.27064`、`k_p_fc = 5.27725`、`c_s_ft = 0.78040`、`k_p_ft = 11.88109`。新增 `solve_process_refs`，仅用工况和标定系数在温度上下界内二分求解自洽温度及力先验。
+- 训练时对每个样本独立均匀抽样，以 `FORCE_MASK_P = 0.15` 的概率屏蔽整窗历史力。验证关闭随机掩码。
+- 独立评估协议 `--mode tf`、`cold_start`、`rollout`。滚动按 5/25/50/100/250 ms 提前量计分。增加有符号偏差和去均值波形 RMSE，冷启动提供纯物理先验 `P_mech` 基线。
+- 开训诊断按档位检查 M0 的原始 RPM 不变性、M2/M3 的先验耦合差异及屏蔽窗口的力输入零泄漏。
+
+### 修复
+
+- `data_loader_dual.py` 和 `predict_transformer_dual.py` 的主路径改用自洽工况参考值，消除实测 Fc 经温度参考泄漏的问题。
+- `build_dual_scaler` 复用缓存前校验 `train_files`、`channel_map` 和 `data_dir`。
+- `loss.py` 修复空目标 `loss_mask` 导致的 NaN 和回退到无掩码计算的问题。
+- `train_transformer_dual.py` 独立跟踪选模指标 `selection_metric` 与早停指标 `es_metric`。
+
+### 移除
+
+- **破坏性变更**。全部档位移除可训练的 `head_edot`。M0/M1 同时移除 `head_eps`、`head_t` 及 `ForcePatchTokenizer` 中的 `eps_ctx`、`T_ctx` 输入。
+- 移除 `PINN_constants.json` 中单位有误的旧 `C1_MPa` 值（约 135127.8）。
+- `evaluate_transformer_dual.py` 停止为 M0/M1 合成有限差分 `epsilon_dot`。
+
+## [1.4.0] - 2026-12-03
+
+提交 `cc6a797`。
+
+### 变更
+
+- 改用 Slim P2-A 分块 CNN–Transformer，1500 点上下文预测 50 点（5 ms）。块长 `P=10`，使用主轴四阶谐波、局部门控振动包络融合及五个预测节点的线性插值。
+
+## [1.3.0] - 2026-12-03
+
+提交 `adb7529`。
+
+### 新增
+
+- 微车削合力公式 `formula_1_micro_turning_res`，以及 `calibrate_physics.py` 的非负 OLS 合力标定。
+
+### 变更
+
+- 将热量分配系数 `HEAT_TO_CHIP` 由 0.8 调至 0.25。
+
+## [1.2.0] - 2026-12-02
+
+提交 `9ab7801`。
+
+### 变更
+
+- 物理损失改用预测窗均值，温度损失和评估使用动态窗口参考温度。该提交的 `HEAT_TO_CHIP` 为 0.8。
+
+### 新增
+
+- 在逐文件验证和 `pooled_val_r2` 的基础上，增加窗内自相关（AC）及预测塌缩诊断。
+
+## [1.1.0] - 2026-12-01
+
+提交 `377f897`。
+
+### 新增
+
+- 逐文件验证指标及汇总验证 R²（`pooled_val_r2`）。
+
+### 变更
+
+- 重构为 Fc/Ft 双通道，统一使用 2 秒稳态窗，清理 Eq. 15 的 `formula_1_complete`。
+
+### 移除
+
+- 旧单通道接口及 Fy、vib_y 路径。
+
+## [1.0.0] - 2026-11-27
+
+提交 `046d40b`。
+
+### 新增
+
+- 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
+
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/b001623...HEAD
+[2.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/cc6a797...b001623
+[1.4.0]: https://github.com/chunchunson/Physic-Transformer/compare/adb7529...cc6a797
+[1.3.0]: https://github.com/chunchunson/Physic-Transformer/compare/9ab7801...adb7529
+[1.2.0]: https://github.com/chunchunson/Physic-Transformer/compare/377f897...9ab7801
+[1.1.0]: https://github.com/chunchunson/Physic-Transformer/compare/046d40b...377f897
+[1.0.0]: https://github.com/chunchunson/Physic-Transformer/commit/046d40b7f5ecbf9ee15c9d5422a5259b71aa7811
