@@ -20,3 +20,4 @@ venv/
 .claude/
 .qwen/
 .DS_Store
+aligned/

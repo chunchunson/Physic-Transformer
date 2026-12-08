@@ -84,10 +84,14 @@ class DualPredictor:
         checkpoint_path: Path | str,
         *,
         expected_ablation: Optional[str] = None,
+        expected_train_fraction: Optional[float] = None,
+        expected_subset_seed: Optional[int] = None,
     ) -> None:
         self.device = config.device
         self.checkpoint_path = Path(checkpoint_path)
         self.expected_ablation = expected_ablation
+        self.expected_train_fraction = expected_train_fraction
+        self.expected_subset_seed = expected_subset_seed
         self.scaler: FeatureScaler | None = None
         self.ckpt_meta: Dict[str, Any] = {}
         self.physics_calibration: Optional[Dict[str, Any]] = None
@@ -134,6 +138,34 @@ class DualPredictor:
                 f"CLI 指定的消融档位 {self.expected_ablation!r} 与 checkpoint 档位 {ckpt_ablation!r} 冲突"
             )
 
+        raw_frac = dual_meta.get("train_fraction")
+        if raw_frac is None:
+            raw_frac = 1.0
+        if isinstance(raw_frac, bool) or not isinstance(raw_frac, (int, float)) or not 0.0 < raw_frac <= 1.0:
+            raise ValueError(f"checkpoint dual.train_fraction={raw_frac!r} must be finite and in (0, 1]")
+        ckpt_frac = 1.0 if raw_frac >= 1.0 - 1e-12 else float(raw_frac)
+
+        raw_seed = dual_meta.get("subset_seed")
+        if raw_seed is None:
+            raw_seed = config.SUBSET_SEED
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0:
+            raise ValueError(f"checkpoint dual.subset_seed={raw_seed!r} must be a non-negative int")
+        ckpt_seed = raw_seed
+
+        if self.expected_train_fraction is not None:
+            exp_frac = self.expected_train_fraction
+            if isinstance(exp_frac, bool) or not isinstance(exp_frac, (int, float)) or not 0.0 < exp_frac <= 1.0:
+                raise ValueError(f"expected train_fraction={exp_frac!r} must be finite and in (0, 1]")
+            exp_frac = 1.0 if exp_frac >= 1.0 - 1e-12 else float(exp_frac)
+            if abs(exp_frac - ckpt_frac) > 1e-12:
+                raise ValueError(f"train_fraction mismatch: expected {exp_frac!r}, checkpoint has {ckpt_frac!r}")
+        if self.expected_subset_seed is not None:
+            exp_seed = self.expected_subset_seed
+            if isinstance(exp_seed, bool) or not isinstance(exp_seed, int) or exp_seed < 0:
+                raise ValueError(f"expected subset_seed={exp_seed!r} must be a non-negative int")
+            if ckpt_frac < 1.0 and exp_seed != ckpt_seed:
+                raise ValueError(f"subset_seed mismatch: expected {exp_seed!r}, checkpoint has {ckpt_seed!r}")
+
         spec = config.get_ablation_spec(ckpt_ablation)
         for key in (
             "pe_kind", "anchor_kind",
@@ -144,7 +176,9 @@ class DualPredictor:
                     f"checkpoint dual.{key}={dual_meta[key]!r} 与 {ckpt_ablation} 规范 {spec[key]!r} 不一致"
                 )
 
-        if spec["use_phys_loss"]:
+        need_dual_cal = spec["use_phys_loss"] or (ckpt_frac < 1.0)
+        cal_copy = None
+        if need_dual_cal:
             cal = dual_meta.get("physics_calibration")
             if not isinstance(cal, dict) or not all(
                 k in cal for k in ("c_s_fc", "k_p_fc", "c_s_ft", "k_p_ft")
@@ -153,9 +187,8 @@ class DualPredictor:
                     f"checkpoint ({ckpt_ablation}) 缺少完整的双分量 dual.physics_calibration，"
                     "拒绝静默回退默认物理系数"
                 )
-            self.physics_calibration = dict(cal)
-        else:
-            self.physics_calibration = None
+            cal_copy = dict(cal)
+            cal_copy.setdefault("schema", "dual_v1")
 
         expected_meta = {
             "arch": config.MODEL_ARCH,
@@ -194,6 +227,11 @@ class DualPredictor:
             raise ValueError(f"checkpoint head_force.2.weight 维度为 {head_shape}，期望 {expected_shape}")
 
         config.set_ablation_mode(ckpt_ablation)
+        config.set_train_subset(ckpt_frac, ckpt_seed)
+        config.set_dual_physics_calibration(cal_copy)
+        self.physics_calibration = dict(cal_copy) if cal_copy is not None else None
+        if ckpt_frac == 1.0 and cal_copy is not None:
+            config.set_dual_physics_calibration(None)
         if "force_mask_p" in dual_meta and dual_meta["force_mask_p"] is not None:
             config.HYPERPARAMS["force_mask_p"] = float(dual_meta["force_mask_p"])
         return PINN_Transformer_Dual(ablation_mode=ckpt_ablation).to(self.device)
@@ -208,6 +246,8 @@ class DualPredictor:
             "val_loss_data": ckpt.get("val_loss_data", ckpt.get("val_loss")),
             "training_mode": ckpt.get("training_mode"),
             "ablation_mode": dual_meta.get("ablation_mode"),
+            "train_fraction": config.train_fraction(),
+            "subset_seed": config.subset_seed(),
             "schema_version": dual_meta.get("schema_version"),
             "force_mask_p": dual_meta.get("force_mask_p"),
             "select_from_epoch": ckpt.get("select_from_epoch"),
@@ -792,6 +832,8 @@ class DualPredictor:
 def main() -> None:
     parser = argparse.ArgumentParser(description="双速率 c/t Dual Transformer 预测")
     parser.add_argument("--checkpoint", type=str, default=None)
+    parser.add_argument("--train-fraction", type=float, default=None)
+    parser.add_argument("--subset-seed", type=int, default=None)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS), default=None)
     group.add_argument("--training-mode", choices=["data_driven", "physics_guided"], default=None)
@@ -813,12 +855,25 @@ def main() -> None:
         except Exception:
             pass
 
+    if args.train_fraction is not None or args.subset_seed is not None:
+        cli_frac = config.TRAIN_FRACTION if args.train_fraction is None else args.train_fraction
+        cli_seed = config.SUBSET_SEED if args.subset_seed is None else args.subset_seed
+        config.set_train_subset(cli_frac, cli_seed)
+    else:
+        config.set_train_subset(config.TRAIN_FRACTION, config.SUBSET_SEED)
+
     ckpt = Path(args.checkpoint) if args.checkpoint else _default_checkpoint()
     if not ckpt.is_absolute():
         ckpt = _REPO_ROOT / ckpt
 
-    predictor = DualPredictor(ckpt, expected_ablation=explicit_ablation)
+    predictor = DualPredictor(
+        ckpt,
+        expected_ablation=explicit_ablation,
+        expected_train_fraction=args.train_fraction,
+        expected_subset_seed=args.subset_seed,
+    )
     print(f"ablation_mode={predictor.model.ablation_mode} (training_mode={config.training_mode()})")
+    print(f"train_fraction={config.train_fraction()}, subset_seed={config.subset_seed()}")
     print(f"checkpoint={ckpt}")
     print(f"predictions_dir={config.get_predictions_dir(_REPO_ROOT)}")
 

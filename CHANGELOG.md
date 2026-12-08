@@ -10,6 +10,24 @@
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-08
+
+### 新增
+
+- 少样本训练组学习曲线协议（`--train-fraction`、`--subset-seed`）。按切深分层、轮内均衡转速与进给，确定性嵌套抽取 25%（7 组）⊂ 50%（15 组）⊂ 100%（29 组），验证集（8 组）与测试集（7 组 / 14 文件）保持不变。
+- 零泄露子集双分量自洽标定 `calibrate_dual_from_files()` 与运行时标定覆写 `config.set_dual_physics_calibration()`。当 `train_fraction < 1.0` 时，仅用活跃训练子集的 2 秒稳态均值重拟合 `(c_s_fc, k_p_fc, c_s_ft, k_p_ft)`，并在检查点 `dual` 元数据中记录 `train_fraction`、`subset_seed`、`train_groups`、`train_files` 与子集标定。
+- 子集运行名、评估报告、独立开训诊断与归一化统计缓存使用 `_f{frac}_s{seed}`（如 `_f0p25_s42`、`_f0p5_s42`），保留 100% 基线产物。
+- 开训诊断 `check_split()` 校验活跃训练子集严格属于完整训练集、与验证和测试集互斥，且与 DataLoader 文件清单一致。预测入口 `DualPredictor` 校验子集元数据与标定。评估入口 `_compare_with_baseline()` 严格匹配训练比例、种子、训练组及计分测试文件集合相同的 M0 基线。
+
+### 变更
+
+- `README.md` 升级为 V3（3.0.0）基线文档，回填 100% 满数据 M0 / M1 / M2 的 `tf` 与 `rollout` 实测结果，新增少样本学习曲线命令与待填结果表。
+- `config.set_train_subset()` 与数据加载器统一要求 `subset_seed` 为非负整数。
+
+### 兼容性说明
+
+- 100% 满数据模式（默认 `--train-fraction 1.0`）与 v2.0.1 完全向后兼容，沿用 `DUAL_SCHEMA_VERSION = 2`、`decoder_mode = residual_anchor`、原运行名、原报告路径、`normalization_stats_train_dual.json` 及内建双分量系数。
+
 ## [2.0.1] - 2026-12-07
 
 ### 变更
@@ -114,7 +132,8 @@
 - 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
 
 <!-- v2.0.1 的比较链接以发布标签为端点。 -->
-[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/v2.0.1...v3.0.0
 [2.0.1]: https://github.com/chunchunson/Physic-Transformer/compare/b001623...v2.0.1
 [2.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/cc6a797...b001623
 [1.4.0]: https://github.com/chunchunson/Physic-Transformer/compare/adb7529...cc6a797

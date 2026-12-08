@@ -337,6 +337,13 @@ def train(*, skip_diagnose: bool = False) -> None:
     print(f"参数量：{count_parameters(model):,}")
 
     train_loader, val_loader, test_loader, scaler = create_dataloaders_dual()
+    active_split = getattr(train_loader.dataset, "active_split", None)
+    if isinstance(active_split, dict):
+        train_files_used = list(active_split.get("train", []))
+        train_groups_used = list(active_split.get("train_groups", []))
+    else:
+        train_files_used = list(getattr(train_loader.dataset, "file_names", []))
+        train_groups_used = list(getattr(train_loader.dataset, "experiment_groups", []))
     if skip_diagnose:
         print("[WARN] 已跳过开训诊断")
     else:
@@ -379,8 +386,9 @@ def train(*, skip_diagnose: bool = False) -> None:
     force_mask_p = float(config.HYPERPARAMS.get("force_mask_p", config.FORCE_MASK_P))
     physics_model = config.HYPERPARAMS.get("physics_force_model", config.PHYSICS_FORCE_MODEL)
     calibration = None
-    if physics_model == "micro_turning_dual" and spec["use_phys_loss"]:
-        calibration = config.get_dual_physics_calibration()
+    if physics_model == "micro_turning_dual":
+        if spec["use_phys_loss"] or config.train_fraction() < 1.0:
+            calibration = config.get_dual_physics_calibration()
     elif spec["use_phys_loss"]:
         calibration = config.get_physics_calibration()
     history = {
@@ -440,6 +448,12 @@ def train(*, skip_diagnose: bool = False) -> None:
             "dim_ff": config.DIM_FF,
             "physics_force_model": physics_model,
             "physics_calibration": calibration,
+            "train_fraction": config.train_fraction(),
+            "subset_seed": config.subset_seed(),
+            "n_train_groups": len(train_groups_used),
+            "n_train_files": len(train_files_used),
+            "train_groups": train_groups_used,
+            "train_files": train_files_used,
             "vib_ratio_model": config.VIB_RATIO_MODEL,
             "force_channels": list(FORCE_CHANNELS),
             "vib_channels": list(VIB_CHANNELS),
@@ -722,7 +736,10 @@ if __name__ == "__main__":
         help="默认 both：先 data_driven 再 physics_guided",
     )
     parser.add_argument("--skip-diagnose", action="store_true", help="跳过开训诊断（不建议）")
+    parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
+    parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
     args = parser.parse_args()
+    config.set_train_subset(args.train_fraction, args.subset_seed)
     if sys.platform == "win32":
         try:
             sys.stdout.reconfigure(encoding="utf-8")
@@ -737,6 +754,8 @@ if __name__ == "__main__":
         modes = [config.resolve_ablation_mode(training_mode=args.training_mode)]
     try:
         for am in modes:
+            config.set_train_subset(args.train_fraction, args.subset_seed)
+            config.set_dual_physics_calibration(None)
             config.set_ablation_mode(am)
             train(skip_diagnose=args.skip_diagnose)
     except DiagnosisAbort as exc:

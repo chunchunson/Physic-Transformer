@@ -549,6 +549,20 @@ def _compare_with_baseline(
         return {"available": False, "infer_mode": infer_mode}
     if baseline.get("ablation_mode") not in (None, "m0"):
         return {"available": False, "infer_mode": infer_mode}
+    cur_frac = float(report.get("train_fraction", 1.0))
+    base_frac = float(baseline.get("train_fraction", 1.0))
+    if abs(cur_frac - base_frac) > 1e-12:
+        return {"available": False, "infer_mode": infer_mode, "reason": "train_fraction_mismatch"}
+    if cur_frac < 1.0 - 1e-12:
+        if report.get("subset_seed", config.SUBSET_SEED) != baseline.get("subset_seed", config.SUBSET_SEED):
+            return {"available": False, "infer_mode": infer_mode, "reason": "subset_seed_mismatch"}
+        if report.get("train_groups") is not None and baseline.get("train_groups") is not None:
+            if list(report["train_groups"]) != list(baseline["train_groups"]):
+                return {"available": False, "infer_mode": infer_mode, "reason": "train_groups_mismatch"}
+    cur_keys = sorted((report.get("files") or {}).keys())
+    base_keys = sorted((baseline.get("files") or {}).keys())
+    if not cur_keys or cur_keys != base_keys:
+        return {"available": False, "infer_mode": infer_mode, "reason": "scored_files_mismatch"}
     out: Dict[str, Any] = {
         "available": True,
         "infer_mode": infer_mode,
@@ -608,7 +622,10 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
     )
 
     fig_dir.mkdir(parents=True, exist_ok=True)
-    print(f"ablation_mode={config.ablation_mode()} (training_mode={config.training_mode()}), infer_mode={infer_mode}")
+    print(
+        f"ablation_mode={config.ablation_mode()} (training_mode={config.training_mode()}), infer_mode={infer_mode}, "
+        f"train_fraction={config.train_fraction()}, subset_seed={config.subset_seed()}"
+    )
     print(f"predictions_dir={pred_dir}")
     print(f"figures_dir={fig_dir}")
     print(f"test_files={test_files}")
@@ -619,6 +636,8 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
         "ablation_mode": config.ablation_mode(),
         "training_mode": config.training_mode(),
         "infer_mode": infer_mode,
+        "train_fraction": config.train_fraction(),
+        "subset_seed": config.subset_seed(),
         "force_mask_p": float(config.HYPERPARAMS.get("force_mask_p", config.FORCE_MASK_P)),
         "context_len": config.CONTEXT_LEN_FC,
         "pred_len": config.PRED_LEN_FC,
@@ -745,9 +764,15 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
         report["best_val_data_loss"] = history.get("best_val_data_loss")
         report["select_from_epoch"] = history.get("select_from_epoch")
         report["selection_rule"] = history.get("selection_rule")
+        if isinstance(history.get("dual"), dict):
+            dual_hist = history["dual"]
+            for key in ("n_train_groups", "n_train_files", "train_groups"):
+                if key in dual_hist and dual_hist[key] is not None:
+                    report[key] = dual_hist[key]
     else:
         print(f"未找到训练历史：{hist_path}")
 
+    report["scored_test_files"] = sorted(v.get("file_name", k) for k, v in report["files"].items())
     report["baseline_comparison"] = _compare_with_baseline(
         report, _load_baseline_report(infer_mode), infer_mode=infer_mode
     )
@@ -829,6 +854,8 @@ def main() -> None:
     group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS), default=None)
     group.add_argument("--training-mode", choices=["data_driven", "physics_guided"], default=None)
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
+    parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
+    parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
     args = parser.parse_args()
     if args.ablation_mode is not None or args.training_mode is not None:
         config.set_ablation_mode(
@@ -841,6 +868,7 @@ def main() -> None:
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
+    config.set_train_subset(args.train_fraction, args.subset_seed)
     run_evaluation(infer_mode=args.mode)
 
 

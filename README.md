@@ -1,6 +1,6 @@
 # PINN-Transformer 双速率 — TC4 微切削力预测
 
-当前版本 **v2.0.1**（[VERSION](VERSION) · [CHANGELOG.md](CHANGELOG.md)）
+当前版本 **v3.0.0**（[VERSION](VERSION) · [CHANGELOG.md](CHANGELOG.md)）
 
 用双速率力–振信号同时预测 TC4 微切削的主切削力 Fc 和推力 Ft，通过 M0–M2 比较主轴运动学和双分量软物理约束的贡献。
 
@@ -15,6 +15,7 @@
 | 归一化 | Fc、Ft、Vc、Vt 分通道 Min-Max，统计量只来自训练文件的 2 秒段，训练范围映射到 `[-1, 1]`。切深 1–5 μm、转速 800–1500 rpm、进给 1–2 mm/min 分别映射到 `[0, 1]`。切深 6、7 μm 可超出归一化范围 |
 | 解码 | 每块并行查询 1–5 ms 的五个节点并线性插值。未来真实力只用于监督或计分 |
 | 训练档位 | `--ablation-mode {m0,m1,m2}`，默认档位为 M2。`--training-mode data_driven` 和 `--training-mode physics_guided` 分别映射到 M0 和 M2，两类参数互斥。无参训练依次运行 M0 与 M2 |
+| 少样本曲线 | `--train-fraction`（默认 `1.0`，支持 `0.25` / `0.50` 等）与 `--subset-seed`（默认 `42`）。按切深分层、轮内均衡转速与进给，确定性嵌套抽样 25%（7 组）⊂ 50%（15 组）⊂ 100%（29 组），验证集和测试集固定。比例低于 `1.0` 时自动使用子集归一化缓存与零泄露双分量自洽标定，100% 默认路径与 v2.0.1 完全兼容 |
 | 力掩码 | 默认 `FORCE_MASK_P = 0.0`，关闭训练期随机整窗力屏蔽，专注热态跟踪、跨切深外推与滚动预测。保留 `force_valid=False` 接口供 `cold_start` 零样本断传感测试和零泄漏诊断使用 |
 | 温度闭合 | `solve_process_refs` 只用工况和标定系数求解自洽温度及力先验，温度参考和力先验均不依赖实测力 |
 | 推理协议 | `tf` 每块刷新实测力，`cold_start` 全程无实测力输入，`rollout` 从实测上下文启动并递推 250 ms。三者均使用各块的因果振动上下文 |
@@ -79,6 +80,8 @@ Dataset/Data_raw/data/Data_cutting/ + Dataset/Data_raw/data/data_vibration/
 | 测试合计（`test`） | 7 | 14 |
 
 范围内测试组为 `0-800-1-4`、`0-800-2-2`、`0-1000-1-2`、`0-1000-2-4`、`0-1200-1-4`。外推组为 `0-1000-2-6`、`0-1000-2-7`。7 个异常试次记在 `unused_abnormal`。四通道训练集统计写入 `Dataset/Processed_dual/normalization_stats_train_dual.json`。
+
+V3 只对训练组做确定性嵌套抽样，25%（7 组）⊂ 50%（15 组）⊂ 100%（29 组）。验证集固定为 8 组，测试集固定为 7 组 / 14 文件。子集归一化统计按比例和种子分别写入 `normalization_stats_train_dual_f0p25_s42.json` 等文件，保留 100% 的统计文件。
 
 ## 模型和损失
 
@@ -155,7 +158,24 @@ python plot_exp_vs_baseline_compare.py
 - 评估图位于 `results/figures_data/{run_name}/`，报告为 `results/transformer_evaluation_report_dual_v2_{am}_p50[_lp0p0002][_{cold_start|rollout}].json`。`{am}` 为 `m0`–`m2`，`_lp0p0002` 只用于 M2，`tf` 省略协议后缀。
 - 对比图脚本默认读取 M0 与 M2 的 `tf` 预测，写入 `results/figures_data/compare_tf_2s_lp0p0002/`，每个测试文件输出 Fc/Ft 的 `{file_name}_{ch}_tf_overlay.png` 及 `{file_name}_tf_metrics.png`。
 
-## 双通道测试结果（待跑）
+### V3 少样本（25%，seed=42）
+
+按 M0、M1、M2 顺序训练，再分别预测和评估 `tf` 与 `rollout`。运行 50% 时只需把 `0.25` 改为 `0.50`。
+
+```bash
+subset=(--train-fraction 0.25 --subset-seed 42)
+for am in m0 m1 m2; do
+    python train_transformer_dual.py --ablation-mode "$am" "${subset[@]}" || break
+    for mode in tf rollout; do
+        python predict_transformer_dual.py --ablation-mode "$am" --mode "$mode" --split test "${subset[@]}" &&
+            python evaluate_transformer_dual.py --ablation-mode "$am" --mode "$mode" "${subset[@]}"
+    done
+done
+```
+
+当 `train_fraction < 1.0` 时，运行名与评估报告名在物理权重后缀 `_lp0p0002`（如有）和协议后缀（如有）之前加入 `_f{frac}_s{seed}`，如 `_f0p25_s42`、`_f0p5_s42`。25% 的运行名示例为 `transformer_dual_v2_m0_c1500p50_r2_f0p25_s42` 和 `transformer_dual_v2_m2_c1500p50_r2_f0p25_s42_lp0p0002`。独立开训诊断使用相同子集参数，写入 `results/diagnosis_preflight_f0p25_s42.json`。
+
+## 双通道测试结果（100% 已验证基线 + V3 少样本学习曲线）
 
 三档均需使用解码器标记为 `residual_anchor` 的 schema 2 检查点。预测入口严格校验 schema、解码器标记、模型规格和权重，拒绝旧版或未版本化检查点，以及与 CLI 档位不一致的检查点。
 
@@ -163,9 +183,9 @@ python plot_exp_vs_baseline_compare.py
 
 | 协议 | 测试范围 | 文件数 | M0 | M1 | M2 |
 |------|----------|-------:|----|----|----|
-| `tf` | 全体 | 14 | — | — | — |
-| `tf` | 1–5 μm | 10 | — | — | — |
-| `tf` | 6–7 μm | 4 | — | — | — |
+| `tf` | 全体 | 14 | 0.0028 / 0.8959，0.0048 / 0.8250（均值 0.0038 / 0.8604） | 0.0029 / 0.8881，0.0041 / 0.8753（均值 0.0035 / 0.8817） | 0.0030 / 0.8866，0.0042 / 0.8703（均值 0.0036 / 0.8784） |
+| `tf` | 1–5 μm | 10 | 0.0030 / 0.9101，0.0046 / 0.8618 | 0.0031 / 0.9007，0.0044 / 0.8721 | 0.0031 / 0.9019，0.0045 / 0.8657 |
+| `tf` | 6–7 μm | 4 | 0.0024 / 0.8603，0.0055 / 0.7331 | 0.0025 / 0.8565，0.0035 / 0.8834 | 0.0026 / 0.8483，0.0036 / 0.8819 |
 | `cold_start` | 全体 | 14 | — | — | — |
 | `cold_start` | 1–5 μm | 10 | — | — | — |
 | `cold_start` | 6–7 μm | 4 | — | — | — |
@@ -174,11 +194,21 @@ python plot_exp_vs_baseline_compare.py
 
 | 提前量（ms） | M0 | M1 | M2 |
 |-------------:|----|----|----|
-| 5 | — | — | — |
-| 25 | — | — | — |
-| 50 | — | — | — |
-| 100 | — | — | — |
-| 250 | — | — | — |
+| 5 | 0.0028 / 0.7458，0.0046 / 0.6899 | 0.0029 / 0.7451，0.0041 / 0.7936 | 0.0029 / 0.7343，0.0042 / 0.7575 |
+| 25 | 0.0079 / -0.3335，0.0104 / -0.1536 | 0.0072 / -0.0968，0.0082 / 0.3149 | 0.0071 / -0.0878，0.0080 / 0.2963 |
+| 50 | 0.0083 / -0.2921，0.0106 / -0.0416 | 0.0083 / -0.3634，0.0095 / -0.0230 | 0.0082 / -0.2947，0.0092 / 0.0668 |
+| 100 | 0.0101 / -0.4866，0.0116 / -0.3513 | 0.0096 / -0.3739，0.0105 / -0.3124 | 0.0094 / -0.3441，0.0099 / -0.1068 |
+| 250 | 0.0106 / -0.8683，0.0128 / -0.3927 | 0.0103 / -0.7715，0.0116 / -0.1446 | 0.0105 / -0.8649，0.0123 / -0.3717 |
+
+在未见切深 6–7 μm 的 25 / 50 / 100 ms `rollout` 中，平均 R² 按 M0 < M1 < M2 严格递增，平均 RMSE 严格递减（R² / RMSE，25 ms 为 -0.5361 / 8.95 mN → +0.0076 / 6.67 mN → +0.1455 / 6.11 mN，50 ms 为 -0.2871 / 9.89 mN → +0.0936 / 7.47 mN → +0.2053 / 7.00 mN，100 ms 为 -0.5352 / 10.34 mN → +0.0229 / 7.93 mN → +0.1288 / 7.45 mN）。
+
+### V3 少样本学习曲线（tf，seed=42）
+
+| 训练比例 | 训练组 | M0 全体 R² / RMSE | M1 全体 R² / RMSE | M2 全体 R² / RMSE | 6–7 μm 均值 R²（M0 / M1 / M2） |
+|----------|-------:|-------------------|-------------------|-------------------|--------------------------------|
+| 25% | 7 | — | — | — | — |
+| 50% | 15 | — | — | — | — |
+| 100% | 29 | 0.8604 / 3.82 mN | 0.8817 / 3.55 mN | 0.8784 / 3.60 mN | 0.7967 / 0.8700 / 0.8651 |
 
 ## 代码各管什么
 
@@ -186,22 +216,22 @@ python plot_exp_vs_baseline_compare.py
 |------|------|
 | `VERSION` | 当前仓库版本号 |
 | `CHANGELOG.md` | 版本变更记录及版本号约定 |
-| `config.py` | 档位、schema、力掩码、标定系数、物理常数路径、训练参数与版本化输出路径 |
+| `config.py` | 档位、schema、力掩码、物理常数路径、训练参数、子集配置、运行时标定覆写与版本化输出路径 |
 | `data_align.py` | 原始力–振配对与时间对齐，输出对齐数据和质量记录 |
 | `extract_steady.py` | 按 Fx 找整段稳态窗，并在其内选 2 秒窗 |
 | `process_dualrate.py` | 原生速率稳态裁切与四通道滤波，输出 NPZ、元数据和滤波对比图 |
 | `data_process_v2.py` | Dynoware CSV 读取及 Butterworth 低通、SavGol、FFT |
-| `data_loader_dual.py` | 读取划分和 2 秒窗，校验训练集 scaler 缓存，构建滑窗及无实测力泄漏的工况参考 |
+| `data_loader_dual.py` | 读取划分和 2 秒窗，确定性抽取嵌套训练组并隔离归一化缓存，构建滑窗及无实测力泄漏的工况参考 |
 | `data_utils.py` | 工况表、实验组、对齐数据及划分的共用读写与解析 |
 | `scaler.py` | 四通道独立 Min-Max、工况和物理量归一化及 scaler 序列化 |
 | `model_transformer_dual.py` | M0–M2 的编码和锚点、力输入掩码、振动门控融合、解码器查询与节点插值 |
 | `formulas.py` | 双分量微车削、合力兼容公式、材料本构、运动学应变率及自洽温度闭合 |
-| `calibrate_physics.py` | 对合力模型的 c_s、k_p 做非负 OLS 标定 |
+| `calibrate_physics.py` | 合力模型的非负 OLS 标定，以及仅用活跃训练子集 2 秒稳态均值的双分量自洽标定 |
 | `loss.py` | 双通道数据损失、窗口平均力物理损失、应变和温度约束及目标掩码处理 |
-| `train_transformer_dual.py` | M0–M2 训练（无参运行 M0/M2）及可选力掩码、逐文件验证、独立选模和早停、schema 2 检查点 |
-| `diagnose_transformer_dual.py` | 按档位检查划分、相位、零泄漏和梯度，跟踪训练数值健康 |
-| `predict_transformer_dual.py` | 严格校验检查点并执行三种推理协议，导出双通道预测与基线 |
-| `evaluate_transformer_dual.py` | 按协议、文件、通道和切深子集评估，按提前量汇总滚动指标 |
+| `train_transformer_dual.py` | M0–M2 训练（无参运行 M0/M2）、可选力掩码、逐文件验证、独立选模和早停，保存含子集元数据及标定的 schema 2 检查点 |
+| `diagnose_transformer_dual.py` | 校验活跃训练子集的归属、互斥性和文件清单，按档位检查相位、零泄漏和梯度，跟踪训练数值健康 |
+| `predict_transformer_dual.py` | 校验检查点、子集元数据与标定，执行三种推理协议并导出双通道预测与基线 |
+| `evaluate_transformer_dual.py` | 按协议、文件、通道、切深和提前量汇总指标，严格匹配同比例、同种子、同训练组和同计分文件的 M0 基线 |
 | `eval_utils.py` | 通用回归指标和单文件预测绘图 |
 | `plot_exp_vs_baseline_compare.py` | M0/M2 的 `tf` 测试集 Fc/Ft 叠图和指标对比 |
 | `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |

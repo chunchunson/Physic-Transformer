@@ -140,6 +140,8 @@ LOSS_WEIGHT_FT: float = 0.5
 
 DUAL_SCHEMA_VERSION: int = 2
 FORCE_MASK_P: float = 0.0
+TRAIN_FRACTION: float = 1.0
+SUBSET_SEED: int = 42
 ABLATION_SPECS: dict[str, dict] = {
     "m0": {
         "ablation_mode": "m0", "training_mode": "data_driven",
@@ -162,6 +164,8 @@ HYPERPARAMS = {
     "training_mode": "physics_guided",
     "ablation_mode": "m2",
     "force_mask_p": FORCE_MASK_P,
+    "train_fraction": TRAIN_FRACTION,
+    "subset_seed": SUBSET_SEED,
     "model_arch": MODEL_ARCH,
     "patch_size_fc": PATCH_SIZE_FC,
     "spindle_harmonics": SPINDLE_HARMONICS,
@@ -194,6 +198,8 @@ HYPERPARAMS = {
     "loss_weight_fc": LOSS_WEIGHT_FC,
     "loss_weight_ft": LOSS_WEIGHT_FT,
 }
+
+_ACTIVE_DUAL_PHYSICS_CALIBRATION: dict | None = None
 
 F_C_MIN = 0.385845
 F_C_MAX = 1.611063
@@ -242,7 +248,57 @@ def get_physics_calibration() -> dict:
     return {"c_s": c_s, "k_p": k_p, "source": str(path)}
 
 
+def train_fraction() -> float:
+    return float(HYPERPARAMS.get("train_fraction", TRAIN_FRACTION))
+
+
+def subset_seed() -> int:
+    return int(HYPERPARAMS.get("subset_seed", SUBSET_SEED))
+
+
+def set_train_subset(fraction: float = 1.0, seed: int = 42) -> None:
+    global _ACTIVE_DUAL_PHYSICS_CALIBRATION
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 < fraction <= 1.0:
+        raise ValueError("fraction must be finite and in (0, 1]")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("seed must be a non-negative int")
+    fraction = 1.0 if fraction >= 1.0 - 1e-12 else float(fraction)
+    if fraction == 1.0 or (fraction, int(seed)) != (train_fraction(), subset_seed()):
+        _ACTIVE_DUAL_PHYSICS_CALIBRATION = None
+    HYPERPARAMS["train_fraction"] = float(fraction)
+    HYPERPARAMS["subset_seed"] = int(seed)
+
+
+def set_dual_physics_calibration(calibration: dict | None) -> None:
+    global _ACTIVE_DUAL_PHYSICS_CALIBRATION
+    if calibration is None:
+        _ACTIVE_DUAL_PHYSICS_CALIBRATION = None
+        return
+    if not isinstance(calibration, dict) or calibration.get("schema") != "dual_v1":
+        raise ValueError("calibration must be a dict with schema 'dual_v1'")
+
+    active = dict(calibration)
+    active.setdefault("workpiece_diameter_mm", workpiece_diameter_mm)
+    active.setdefault("source", "subset_dual_v1")
+    for key in ("c_s_fc", "k_p_fc", "c_s_ft", "k_p_ft", "workpiece_diameter_mm"):
+        value = active.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a finite number")
+        try:
+            value = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{key} must be a finite number") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{key} must be finite and non-negative")
+        active[key] = value
+    if active["workpiece_diameter_mm"] <= 0:
+        raise ValueError("workpiece_diameter_mm must be positive")
+    _ACTIVE_DUAL_PHYSICS_CALIBRATION = active
+
+
 def get_dual_physics_calibration() -> dict:
+    if _ACTIVE_DUAL_PHYSICS_CALIBRATION is not None:
+        return dict(_ACTIVE_DUAL_PHYSICS_CALIBRATION)
     return {
         "c_s_fc": PHYS_C_S_FC,
         "k_p_fc": PHYS_K_P_FC_N_PER_MM,
@@ -381,11 +437,27 @@ def _mask_run_tag() -> str:
     return f'_mask{f"{p:g}".replace(".", "p")}' if p > 0 else ""
 
 
+def _subset_run_tag() -> str:
+    fraction = train_fraction()
+    if fraction >= 1.0 - 1e-12:
+        return ""
+    frac_txt = f"{fraction:g}".replace(".", "p")
+    return f"_f{frac_txt}_s{subset_seed()}"
+
+
+def get_dual_norm_stats_path(data_dir: Path | None = None) -> Path:
+    base = Path(data_dir) if data_dir is not None else DUAL_DATA_DIR
+    tag = _subset_run_tag()
+    if not tag:
+        return base / DUAL_NORM_STATS_JSON.name if data_dir is not None else DUAL_NORM_STATS_JSON
+    return base / f"normalization_stats_train_dual{tag}.json"
+
+
 def get_run_name(mode: str | None = None) -> str:
     am = resolve_ablation_mode(ablation_mode=mode) if mode is not None else ablation_mode()
     return (
         f"transformer_dual_v2_{am}_c{CONTEXT_LEN_FC}p{PRED_LEN_FC}_r{VIB_RATIO_MODEL}"
-        f"{_mask_run_tag()}{_physics_run_tag(am)}"
+        f"{_mask_run_tag()}{_subset_run_tag()}{_physics_run_tag(am)}"
     )
 
 
@@ -415,16 +487,19 @@ def get_evaluation_report_path(
         / "results"
         / (
             f"transformer_evaluation_report_dual_v2_{am}_p{PRED_LEN_FC}"
-            f"{_mask_run_tag()}{_physics_run_tag(am)}{infer_tag}.json"
+            f"{_mask_run_tag()}{_subset_run_tag()}{_physics_run_tag(am)}{infer_tag}.json"
         )
     )
 
 
 def print_config_dual() -> None:
     hp = HYPERPARAMS
+    fraction = train_fraction()
+    seed_summary = f" subset_seed={subset_seed()}" if fraction < 1.0 else ""
     print(
         f"mode={hp['training_mode']} ablation={ablation_mode()} "
-        f"mask_p={float(hp.get('force_mask_p', FORCE_MASK_P)):g} | run={get_run_name()} | "
+        f"mask_p={float(hp.get('force_mask_p', FORCE_MASK_P)):g} "
+        f"train_frac={fraction:g}{seed_summary} | run={get_run_name()} | "
         f"window={CONTEXT_LEN_FC}->{PRED_LEN_FC} slide={TRAIN_SLIDE_STEP_FC} | "
         f"arch={MODEL_ARCH} patch={PATCH_SIZE_FC} harmonics={SPINDLE_HARMONICS} d_model={D_MODEL} | "
         f"batch={hp['batch_size']} epochs={hp['max_epochs']} lr={hp['lr']}"

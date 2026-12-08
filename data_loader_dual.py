@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -45,6 +46,123 @@ def load_dual_split(path: Path | None = None) -> Dict[str, List[str]]:
         "train": list(data["train"]),
         "val": list(data["val"]),
         "test": list(data["test"]),
+    }
+
+
+def subsample_train_groups(
+    train_files: List[str],
+    cutting_params: Dict[str, Dict[str, float]],
+    *,
+    train_fraction: float = 1.0,
+    subset_seed: int = 42,
+) -> Tuple[List[str], List[str]]:
+    if (
+        isinstance(train_fraction, bool)
+        or not isinstance(train_fraction, (int, float))
+        or not 0.0 < train_fraction <= 1.0
+    ):
+        raise ValueError("train_fraction must be finite and in (0, 1]")
+    if isinstance(subset_seed, bool) or not isinstance(subset_seed, int) or subset_seed < 0:
+        raise ValueError("subset_seed must be a non-negative int")
+
+    train_files = list(train_files)
+    if not train_files:
+        raise ValueError("train_files must not be empty")
+    if train_fraction >= 1.0 - 1e-12:
+        train_fraction = 1.0
+
+    groups: Dict[str, List[str]] = {}
+    for fn in train_files:
+        groups.setdefault(experiment_stem(fn), []).append(fn)
+    if train_fraction == 1.0:
+        return train_files, sorted(groups)
+
+    buckets: Dict[float, List[str]] = {}
+    group_conditions: Dict[str, Tuple[float, float]] = {}
+    for group in sorted(groups):
+        fn = groups[group][0]
+        params = cutting_params.get(fn) or resolve_cutting_params(
+            strip_abnormal_mark(fn), cutting_params
+        )
+        alpha_p, n_rpm, v_f = (float(params[key]) for key in ("alpha_p", "n", "v_f"))
+        if not all(map(math.isfinite, (alpha_p, n_rpm, v_f))):
+            raise ValueError(f"Cutting parameters must be finite for {fn}")
+        buckets.setdefault(alpha_p, []).append(group)
+        group_conditions[group] = (n_rpm, v_f)
+
+    rng = np.random.default_rng(int(subset_seed))
+    sorted_depths = sorted(buckets)
+    for depth in sorted_depths:
+        rng.shuffle(buckets[depth])
+
+    rpm_cnt: Dict[float, int] = {}
+    vf_cnt: Dict[float, int] = {}
+    pair_cnt: Dict[Tuple[float, float], int] = {}
+    order: List[str] = []
+    while len(order) < len(groups):
+        active_depths = [depth for depth in sorted_depths if buckets[depth]]
+        rng.shuffle(active_depths)
+        for depth in active_depths:
+            bucket = buckets[depth]
+            best_i = min(
+                range(len(bucket)),
+                key=lambda i: (
+                    rpm_cnt.get(group_conditions[bucket[i]][0], 0),
+                    vf_cnt.get(group_conditions[bucket[i]][1], 0),
+                    pair_cnt.get(group_conditions[bucket[i]], 0),
+                    i,
+                ),
+            )
+            chosen = bucket.pop(best_i)
+            order.append(chosen)
+            pair = group_conditions[chosen]
+            rpm, vf = pair
+            rpm_cnt[rpm] = rpm_cnt.get(rpm, 0) + 1
+            vf_cnt[vf] = vf_cnt.get(vf, 0) + 1
+            pair_cnt[pair] = pair_cnt.get(pair, 0) + 1
+
+    k = max(1, min(len(order), int(math.floor(len(order) * float(train_fraction) + 0.5))))
+    selected_groups = sorted(order[:k])
+    selected_set = set(selected_groups)
+    selected_files = [fn for fn in train_files if experiment_stem(fn) in selected_set]
+    return selected_files, selected_groups
+
+
+def resolve_active_split(
+    split_json: Path | None = None,
+    *,
+    cutting_params: Optional[Dict[str, Dict[str, float]]] = None,
+    train_fraction: Optional[float] = None,
+    subset_seed: Optional[int] = None,
+) -> Dict:
+    split = load_dual_split(split_json)
+    frac = config.train_fraction() if train_fraction is None else train_fraction
+    seed = config.subset_seed() if subset_seed is None else subset_seed
+    if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0.0 < frac <= 1.0:
+        raise ValueError("train_fraction must be finite and in (0, 1]")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("subset_seed must be a non-negative int")
+    if frac >= 1.0 - 1e-12:
+        frac = 1.0
+
+    if frac == 1.0:
+        active_train = list(split["train"])
+        train_groups = sorted({experiment_stem(fn) for fn in active_train})
+    else:
+        params = cutting_params if cutting_params is not None else load_cutting_parameters(
+            Path(config.CUTTING_PARAMS_FILE)
+        )
+        active_train, train_groups = subsample_train_groups(
+            split["train"], params, train_fraction=frac, subset_seed=seed
+        )
+    return {
+        "train": active_train,
+        "val": list(split["val"]),
+        "test": list(split["test"]),
+        "full_train": list(split["train"]),
+        "train_groups": train_groups,
+        "train_fraction": float(frac),
+        "subset_seed": int(seed),
     }
 
 
@@ -235,9 +353,13 @@ class DualSeq2SeqDataset(Dataset):
         use_augmentation: bool = False,
         aug_probability: float = 0.3,
         crop_steady_2s: bool = False,
+        calibration: Optional[Dict] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.scaler = scaler
+        self.calibration = dict(calibration) if calibration is not None else None
+        self.file_names = list(file_names)
+        self.experiment_groups = sorted({experiment_stem(fn) for fn in self.file_names})
         self.context_len = int(context_len)
         self.pred_len = int(pred_len)
         self.total_len = self.context_len + self.pred_len
@@ -248,11 +370,11 @@ class DualSeq2SeqDataset(Dataset):
         self.aug_noise_std = 0.01
         self.samples: List[Dict] = []
 
-        for file_name in file_names:
+        for file_name in self.file_names:
             self.samples.extend(self._file_to_samples(file_name, cutting_params))
 
         print(
-            f"[DualSeq2SeqDataset] files={len(file_names)}, "
+            f"[DualSeq2SeqDataset] files={len(self.file_names)}, "
             f"samples={len(self.samples)}, "
             f"ctx={self.context_len}, pred={self.pred_len}, slide={self.slide_step}"
         )
@@ -296,7 +418,7 @@ class DualSeq2SeqDataset(Dataset):
         target_r = int(config.VIB_RATIO_MODEL)
         cl = self.context_len
 
-        refs = solve_process_refs(alpha_p, n_rpm, v_f)
+        refs = solve_process_refs(alpha_p, n_rpm, v_f, calibration=self.calibration)
         eps_u = float(config.eps_unit_from_phys(refs["eps_ref"]))
         temp_k = float(refs["T_ref_K"])
         temp_u = float(config.temp_unit_from_phys(temp_k))
@@ -422,11 +544,42 @@ def create_dataloaders_dual(
     *,
     recompute_norm: bool = False,
     batch_size: Optional[int] = None,
+    train_fraction: Optional[float] = None,
+    subset_seed: Optional[int] = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, FeatureScaler]:
     data_dir = Path(data_dir) if data_dir is not None else config.DUAL_DATA_DIR
-    split = load_dual_split(split_json)
+    frac = config.train_fraction() if train_fraction is None else train_fraction
+    seed = config.subset_seed() if subset_seed is None else subset_seed
+    config.set_train_subset(frac, seed)
     cutting_params = load_cutting_parameters(Path(config.CUTTING_PARAMS_FILE))
-    scaler = build_dual_scaler(split["train"], data_dir, recompute=recompute_norm)
+    active = resolve_active_split(
+        split_json,
+        cutting_params=cutting_params,
+        train_fraction=config.train_fraction(),
+        subset_seed=config.subset_seed(),
+    )
+    stats_path = config.get_dual_norm_stats_path(data_dir)
+    scaler = build_dual_scaler(active["train"], data_dir, stats_path=stats_path, recompute=recompute_norm)
+
+    if config.train_fraction() < 1.0:
+        from calibrate_physics import calibrate_dual_from_files
+
+        dual_cal = calibrate_dual_from_files(
+            active["train"],
+            data_dir=data_dir,
+            train_fraction=config.train_fraction(),
+            subset_seed=config.subset_seed(),
+        )
+        config.set_dual_physics_calibration(dual_cal)
+        print(
+            f"[subset train] frac={config.train_fraction():g} seed={config.subset_seed()} | "
+            f"groups={len(active['train_groups'])} files={len(active['train'])} | "
+            f"dual_calib Fc=({dual_cal['c_s_fc']:.5f}, {dual_cal['k_p_fc']:.5f}) "
+            f"Ft=({dual_cal['c_s_ft']:.5f}, {dual_cal['k_p_ft']:.5f})"
+        )
+    else:
+        config.set_dual_physics_calibration(None)
+        dual_cal = None
 
     bs = int(batch_size if batch_size is not None else config.BATCH_SIZE_DUAL)
     cl = config.CONTEXT_LEN_FC
@@ -443,6 +596,7 @@ def create_dataloaders_dual(
             slide_step=slide,
             use_augmentation=aug,
             crop_steady_2s=True,
+            calibration=dual_cal,
         )
         return DataLoader(
             ds,
@@ -453,12 +607,13 @@ def create_dataloaders_dual(
             collate_fn=collate_dual_batch,
         )
 
-    return (
-        _make(split["train"], slide=config.TRAIN_SLIDE_STEP_FC, aug=True, shuffle=True),
-        _make(split["val"], slide=config.INFER_STRIDE_FC, aug=False, shuffle=False),
-        _make(split["test"], slide=config.INFER_STRIDE_FC, aug=False, shuffle=False),
-        scaler,
-    )
+    train_loader = _make(active["train"], slide=config.TRAIN_SLIDE_STEP_FC, aug=True, shuffle=True)
+    val_loader = _make(active["val"], slide=config.INFER_STRIDE_FC, aug=False, shuffle=False)
+    test_loader = _make(active["test"], slide=config.INFER_STRIDE_FC, aug=False, shuffle=False)
+    train_loader.dataset.active_split = active
+    train_loader.dataset.dual_calibration = dict(dual_cal) if dual_cal is not None else None
+    train_loader.dataset.norm_stats_path = stats_path
+    return train_loader, val_loader, test_loader, scaler
 
 
 def _smoke_test() -> None:
@@ -482,14 +637,20 @@ def main() -> None:
     p = argparse.ArgumentParser(description="双速率 c/t Dataset 冒烟 / 写归一化统计")
     p.add_argument("--smoke", action="store_true", help="构建 loader 并打印一个 batch")
     p.add_argument("--recompute-norm", action="store_true")
+    p.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
+    p.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
     args = p.parse_args()
+    config.set_train_subset(args.train_fraction, args.subset_seed)
     if args.smoke:
         _smoke_test()
         return
-    split = load_dual_split()
-    scaler = build_dual_scaler(split["train"], config.DUAL_DATA_DIR, recompute=args.recompute_norm)
+    active = resolve_active_split()
+    stats_path = config.get_dual_norm_stats_path()
+    scaler = build_dual_scaler(
+        active["train"], config.DUAL_DATA_DIR, stats_path=stats_path, recompute=args.recompute_norm
+    )
     print(
-        f"norm stats → {config.DUAL_NORM_STATS_JSON}\n"
+        f"norm stats → {stats_path}\n"
         f"Fc=[{scaler.force_min['Fc']:.4f}, {scaler.force_max['Fc']:.4f}] "
         f"Ft=[{scaler.force_min['Ft']:.4f}, {scaler.force_max['Ft']:.4f}]\n"
         f"Vc=[{scaler.vib_min['Vc']:.4g}, {scaler.vib_max['Vc']:.4g}] "

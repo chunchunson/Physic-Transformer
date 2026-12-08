@@ -51,7 +51,12 @@ def _tensor_finite(x: torch.Tensor) -> bool:
     return bool(torch.isfinite(x).all().item())
 
 
-def check_split() -> List[Check]:
+def check_split(
+    active_split: Optional[Dict[str, Any]] = None,
+    *,
+    train_files: Optional[List[str]] = None,
+    val_files: Optional[List[str]] = None,
+) -> List[Check]:
     split = load_dual_split()
     out: List[Check] = []
     sets = {k: set(split[k]) for k in ("train", "val", "test")}
@@ -79,6 +84,45 @@ def check_split() -> List[Check]:
             "实验组无跨集合" if not g_overlap else f"组泄露: {sorted(g_overlap)}",
         )
     )
+    if active_split is not None:
+        active_train = list(active_split.get("train", []))
+        active_val = list(active_split.get("val", split["val"]))
+        active_test = list(active_split.get("test", split["test"]))
+        active_groups = {experiment_stem(n) for n in active_train}
+        non_train_files = set(active_val) | set(active_test) | sets["val"] | sets["test"]
+        non_train_groups = {experiment_stem(n) for n in non_train_files}
+
+        out.append(_check("active_train_nonempty", bool(active_train), f"训练文件数={len(active_train)}"))
+        out.append(_check(
+            "active_train_subset_of_full", set(active_train).issubset(sets["train"]),
+            "检查活动训练文件是否全部属于完整训练集",
+        ))
+        out.append(_check(
+            "active_train_disjoint_eval",
+            not (set(active_train) & non_train_files) and not (active_groups & non_train_groups),
+            "检查活动训练集与验证、测试集的文件和实验组是否互斥",
+        ))
+        if train_files is not None:
+            out.append(_check(
+                "loader_train_manifest_matches", list(train_files) == active_train,
+                "检查训练加载器与活动训练文件清单是否一致",
+            ))
+        if val_files is not None:
+            out.append(_check(
+                "loader_val_manifest_matches", list(val_files) == active_val,
+                "检查验证加载器与活动验证文件清单是否一致",
+            ))
+    else:
+        if train_files is not None:
+            out.append(_check(
+                "loader_train_subset_of_full", bool(train_files) and set(train_files).issubset(sets["train"]),
+                "检查训练加载器清单是否非空且属于完整训练集",
+            ))
+        if val_files is not None:
+            out.append(_check(
+                "loader_val_subset_of_full", bool(val_files) and set(val_files).issubset(sets["val"]),
+                "检查验证加载器清单是否非空且属于完整验证集",
+            ))
     return out
 
 
@@ -402,6 +446,9 @@ def save_report(checks: List[Check], path: Path, extra: Optional[Dict[str, Any]]
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "training_mode": config.training_mode(),
+        "ablation_mode": config.ablation_mode(),
+        "train_fraction": config.train_fraction(),
+        "subset_seed": config.subset_seed(),
         "run_name": config.get_run_name(),
         "n_error": sum(1 for c in checks if c.level == "error"),
         "n_warn": sum(1 for c in checks if c.level == "warn"),
@@ -413,9 +460,15 @@ def save_report(checks: List[Check], path: Path, extra: Optional[Dict[str, Any]]
     print(f"诊断报告：{path}")
 
 
-def run_preflight(model, train_loader, val_loader, scaler, save_dir: Optional[Path] = None) -> List[Check]:
+def run_preflight(
+    model, train_loader, val_loader, scaler, save_dir: Optional[Path] = None,
+    *, report_name: str = "diagnosis_preflight.json",
+) -> List[Check]:
+    active_split = getattr(train_loader.dataset, "active_split", None)
+    train_files = getattr(train_loader.dataset, "file_names", None)
+    val_files = getattr(val_loader.dataset, "file_names", None)
     checks: List[Check] = []
-    checks.extend(check_split())
+    checks.extend(check_split(active_split, train_files=train_files, val_files=val_files))
     checks.extend(check_lambda_schedule())
     checks.extend(check_pe_timeline(model))
 
@@ -429,7 +482,17 @@ def run_preflight(model, train_loader, val_loader, scaler, save_dir: Optional[Pa
 
     print_report(checks, f"Dual c/t 开训诊断  mode={config.training_mode()}")
     if save_dir is not None:
-        save_report(checks, Path(save_dir) / "diagnosis_preflight.json")
+        if isinstance(active_split, dict):
+            extra = {
+                "n_train_groups": len(active_split["train_groups"]),
+                "n_train_files": len(active_split["train"]),
+            }
+        else:
+            extra = {
+                "n_train_groups": len(getattr(train_loader.dataset, "experiment_groups", [])),
+                "n_train_files": len(train_files) if train_files is not None else 0,
+            }
+        save_report(checks, Path(save_dir) / report_name, extra=extra)
 
     errors = [c for c in checks if c.level == "error"]
     if errors:
@@ -553,6 +616,8 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--ablation-mode", choices=list(config.ABLATION_SPECS))
     group.add_argument("--training-mode", choices=["data_driven", "physics_guided"])
+    parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
+    parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
     args = parser.parse_args()
     config.set_ablation_mode(config.resolve_ablation_mode(
         training_mode=args.training_mode, ablation_mode=args.ablation_mode,
@@ -563,9 +628,11 @@ def main() -> None:
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
+    config.set_train_subset(args.train_fraction, args.subset_seed)
     train_loader, val_loader, _, scaler = create_dataloaders_dual()
     model = PINN_Transformer_Dual().to(config.device)
-    run_preflight(model, train_loader, val_loader, scaler, save_dir=_REPO_ROOT / "results")
+    report_name = f"diagnosis_preflight{config._subset_run_tag()}.json"
+    run_preflight(model, train_loader, val_loader, scaler, save_dir=_REPO_ROOT / "results", report_name=report_name)
     print("开训诊断通过。")
 
 
