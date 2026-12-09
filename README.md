@@ -4,6 +4,17 @@
 
 用双速率力–振信号同时预测 TC4 微切削的主切削力 Fc 和推力 Ft，通过 M0–M2 比较主轴运动学和双分量软物理约束的贡献。
 
+| `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |
+# Sample-Graph
+## Sample
+![sample](assets/1.加工样品.png)
+## Data_process
+![Data_process](assets/2.数据处理.png)
+## Regression
+![Regression](assets/3.回归任务.png)
+## Evaluation
+![Evaluation](assets/4.评估指标.png)
+
 ## 当前协议
 
 | 项 | 做法 |
@@ -196,14 +207,5 @@ python plot_exp_vs_baseline_compare.py
 | `plot_exp_vs_baseline_compare.py` | M0/M2 的 `tf` 测试集 Fc/Ft 叠图和指标对比 |
 | `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |
 
-| `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |
-# Sample-Graph
-## Sample
-![sample](assets/1.加工样品.png)
-## Data_process
-![Data_process](assets/2.数据处理.png)
-## Regression
-![Regression](assets/3.回归任务.png)
-## Evaluation
-![Evaluation](assets/4.评估指标.png)
+
 
