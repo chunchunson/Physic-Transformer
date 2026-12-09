@@ -195,10 +195,9 @@ python plot_exp_vs_baseline_compare.py
 | `eval_utils.py` | 通用回归指标和单文件预测绘图 |
 | `plot_exp_vs_baseline_compare.py` | M0/M2 的 `tf` 测试集 Fc/Ft 叠图和指标对比 |
 | `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |
-```
 | config.py | ...
 | plot_pipeline_stages.py | 原始、对齐和稳态阶段的示意图 |
-```
+
 # Sample-Graph
 ## Sample
 ![sample](assets/1.加工样品.png)
