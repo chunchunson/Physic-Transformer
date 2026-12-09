@@ -199,11 +199,11 @@ python plot_exp_vs_baseline_compare.py
 
 #Sample-Graph
 ##Sample
-assets/1.加工样品.png
+![sample](assets/1.加工样品.png)
 ##Data_process
-assets/2.数据处理.png
+![Data_process](assets/2.数据处理.png)
 ##Regression
-assets/3.回归任务.png
+![Regression](assets/3.回归任务.png)
 ##Evaluation
-assets/4.评估指标.png
+![Evaluation](assets/4.评估指标.png)
 
