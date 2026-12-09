@@ -125,15 +125,6 @@ python diagnose_transformer_dual.py --ablation-mode m2
 
 无参运行 `python train_transformer_dual.py` 依次训练 M0 与 M2。完整消融可按下例训练三档并评估。`tf` 和 `rollout` 为主要协议，`cold_start` 用于零样本断传感压力测试。
 
-```bash
-for am in m0 m1 m2; do
-    python train_transformer_dual.py --ablation-mode "$am" || break
-    for mode in tf rollout cold_start; do
-        python predict_transformer_dual.py --ablation-mode "$am" --mode "$mode" --split test &&
-            python evaluate_transformer_dual.py --ablation-mode "$am" --mode "$mode"
-    done
-done
-
 python plot_exp_vs_baseline_compare.py
 ```
 
@@ -206,4 +197,13 @@ python plot_exp_vs_baseline_compare.py
 | `plot_exp_vs_baseline_compare.py` | M0/M2 的 `tf` 测试集 Fc/Ft 叠图和指标对比 |
 | `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |
 
+#Sample-Graph
+##Sample
+<img width="1184" height="734" alt="1 加工样品" src="https://github.com/user-attachments/assets/2397895d-fca4-4c26-a29e-5b59ec7c91dc" />
+##Data_process
+<img width="1320" height="765" alt="2 数据处理" src="https://github.com/user-attachments/assets/754cfafc-2eee-4101-bfdd-21750e8fcc00" />
+##Regression
+<img width="1350" height="758" alt="3 回归任务" src="https://github.com/user-attachments/assets/2fa5ff44-6b5f-4b32-9046-2f5f2c6b213c" />
+##Evaluation
+<img width="1353" height="757" alt="4 评估指标" src="https://github.com/user-attachments/assets/336311ed-2bd4-4365-b2b4-0f9b68a97bcb" />
 
