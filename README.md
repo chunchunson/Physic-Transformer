@@ -206,14 +206,4 @@ python plot_exp_vs_baseline_compare.py
 | `plot_exp_vs_baseline_compare.py` | M0/M2 的 `tf` 测试集 Fc/Ft 叠图和指标对比 |
 | `plot_pipeline_stages.py` | 原始、对齐和稳态阶段的示意图 |
 
-## 已移除项
 
-- 物理公式中的 `formula_1_F`、`shear_angle_formula` 与尺寸效应系数。Eq. 15 由 `formula_1_complete` 计算，剪切角来自材料常数文件。
-- `USE_FORCE_CHANNEL`、`USE_VIB_CHANNEL` 及旧单通道的模型、归一化与预测接口。`Processed_dual` 的写入字段已去掉 Fy、vib_y 及对应原始信号。
-- 分支全局位置编码 `pos_enc_branch`、`_causal_mask`、块内逐点自回归解码、课程采样及预测力和物理损失路径中的 `[-1.5, 1.5]` 硬截断。
-- `t_norm`、旧的 `FILE_SPLIT` 及力降采样到 1 kHz 的入口。
-- 逐点高频 `SinusoidalPositionalEncoding` 与 2 子步 `LocalForceVibCrossAttention`（`substep_pos`），已替换为 Slim P2-A 的分块位置特征与局部振动包络门控。
-- 全部档位的可训练 `head_edot`，以及 M0/M1 的应变／温度头和力 tokenizer 中的 `eps_ctx`、`T_ctx` 输入。
-- `PINN_constants.json` 中单位有误的旧 `C1_MPa` 值（约 135127.8）。
-- 训练和推理主路径中按窗口实测 Fc 计算参考温度的做法，以及评估中为 M0/M1 合成有限差分 `epsilon_dot` 的后备路径。
-- Design C 的解码器先验偏差覆写、第四个消融档位、训练期默认随机整窗力掩码（原 `FORCE_MASK_P=0.15`）及开训诊断的 `prior_coupling` 探针。
