@@ -199,11 +199,11 @@ python plot_exp_vs_baseline_compare.py
 
 #Sample-Graph
 ##Sample
-<img width="1184" height="734" alt="1 加工样品" src="https://github.com/user-attachments/assets/2397895d-fca4-4c26-a29e-5b59ec7c91dc" />
+assets/1.加工样品.png
 ##Data_process
-<img width="1320" height="765" alt="2 数据处理" src="https://github.com/user-attachments/assets/754cfafc-2eee-4101-bfdd-21750e8fcc00" />
+assets/2.数据处理.png
 ##Regression
-<img width="1350" height="758" alt="3 回归任务" src="https://github.com/user-attachments/assets/2fa5ff44-6b5f-4b32-9046-2f5f2c6b213c" />
+assets/3.回归任务.png
 ##Evaluation
-<img width="1353" height="757" alt="4 评估指标" src="https://github.com/user-attachments/assets/336311ed-2bd4-4365-b2b4-0f9b68a97bcb" />
+assets/4.评估指标.png
 
