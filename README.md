@@ -126,7 +126,6 @@ python diagnose_transformer_dual.py --ablation-mode m2
 无参运行 `python train_transformer_dual.py` 依次训练 M0 与 M2。完整消融可按下例训练三档并评估。`tf` 和 `rollout` 为主要协议，`cold_start` 用于零样本断传感压力测试。
 
 python plot_exp_vs_baseline_compare.py
-```
 
 | 协议 | 可用力历史 | 评估口径 |
 |------|------------|----------|
