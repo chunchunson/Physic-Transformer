@@ -200,13 +200,13 @@ python plot_exp_vs_baseline_compare.py
 | config.py | ...
 | plot_pipeline_stages.py | 原始、对齐和稳态阶段的示意图 |
 ```
-#Sample-Graph
-##Sample
+# Sample-Graph
+## Sample
 ![sample](assets/1.加工样品.png)
-##Data_process
+## Data_process
 ![Data_process](assets/2.数据处理.png)
-##Regression
+## Regression
 ![Regression](assets/3.回归任务.png)
-##Evaluation
+## Evaluation
 ![Evaluation](assets/4.评估指标.png)
 
