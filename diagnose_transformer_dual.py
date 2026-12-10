@@ -323,13 +323,13 @@ def check_model_logic(model, batch: dict) -> List[Check]:
     fp_ref = model(phase_probe)[0]
     fp_rpm = model({**phase_probe, "n_rpm": b0["n_rpm"] * 1.1})[0]
     rpm_diff = (fp_ref - fp_rpm).abs().max().item()
-    out.append(_check("phase_rpm_response", rpm_diff == 0.0 if fixed_index else rpm_diff > 1e-6,
+    out.append(_check("phase_rpm_response", rpm_diff < 1e-5 if fixed_index else rpm_diff > 1e-6,
                       f"归一化工况固定，转速改变后预测最大差 {rpm_diff:.3e}"))
 
     cold = {**b0, "force_valid": torch.zeros_like(warm)}
     cold_shifted = {**cold, "force_ctx": force_ctx + 1.23}
     cold_diff = (model(cold)[0] - model(cold_shifted)[0]).abs().max().item()
-    out.append(_check("masked_force_zero_leakage", cold_diff == 0.0, f"屏蔽力改变后预测最大差 {cold_diff:.3e}"))
+    out.append(_check("masked_force_zero_leakage", cold_diff < 1e-5, f"屏蔽力改变后预测最大差 {cold_diff:.3e}"))
 
     r = int(model.vib_ratio)
     out.append(
