@@ -173,7 +173,9 @@ def check_batch_shapes(batch: dict) -> List[Check]:
 
 
 def check_lambda_schedule() -> List[Check]:
-    use_phys_loss = config.get_ablation_spec()["use_phys_loss"]
+    spec = config.get_ablation_spec()
+    use_phys_loss = spec["use_phys_loss"]
+    expected_lp_zero = spec.get("lambda_physics_override") is not None and float(spec["lambda_physics_override"]) == 0.0
     start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
     lam0 = config.get_lambdas(1)
     lam_on = config.get_lambdas(start + 1)
@@ -189,7 +191,13 @@ def check_lambda_schedule() -> List[Check]:
         ]
     fixed = bool(config.HYPERPARAMS.get("physics_fixed_weights", False))
     if fixed:
-        same = abs(phys0 - phys_on) < 1e-15 and phys0 > 0.0
+        if expected_lp_zero:
+            same = (
+                abs(phys0) < 1e-15 and abs(phys_on) < 1e-15
+                and (float(lam0["lambda_strain"]) > 0.0 or float(lam0["lambda_temp"]) > 0.0)
+            )
+        else:
+            same = abs(phys0 - phys_on) < 1e-15 and phys0 > 0.0
         return [
             _check(
                 "lambda_fixed_from_epoch1",
@@ -526,7 +534,9 @@ def check_epoch_health(
     warmup_epochs: int = 0,
     collapse_streak: Optional[Dict[str, int]] = None,
 ) -> List[Check]:
-    use_phys_loss = config.get_ablation_spec()["use_phys_loss"]
+    spec = config.get_ablation_spec()
+    use_phys_loss = spec["use_phys_loss"]
+    expected_lp_zero = spec.get("lambda_physics_override") is not None and float(spec["lambda_physics_override"]) == 0.0
     start = int(config.HYPERPARAMS.get("physics_curriculum_start", 15))
     out: List[Check] = []
     for name, ld in (("train", train_ld), ("val", val_ld)):
@@ -536,6 +546,8 @@ def check_epoch_health(
     w_phys = float(train_ld.get("w_physics", 0.0))
     if not use_phys_loss:
         out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"data_driven w_physics={w_phys}（应为 0）"))
+    elif expected_lp_zero:
+        out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"ep{epoch} w_physics={w_phys}（应为 0）"))
     elif bool(config.HYPERPARAMS.get("physics_fixed_weights", False)) or epoch > start:
         out.append(_check("epoch_phys_after_start", w_phys > 0.0, f"ep{epoch} w_physics={w_phys}（应>0）", warn=True))
     else:

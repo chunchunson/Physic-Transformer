@@ -10,6 +10,22 @@
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-21
+
+### 新增
+
+- 新增隔离消融档位 `m2_ch1`（`force_in_channels=1`、`use_phys_ctx=False`，保留物理头与三项物理损失），用于排查 M2 编码器首层常数通道（`eps_ctx`、`T_ctx`）对少样本波形学习的影响，不覆盖原 3 通道 `m2` 权重与报告。
+- 新增隔离诊断档位 `m2_ch1_lp0`（在 `m2_ch1` 基础上通过 `lambda_physics_override=0.0` 仅关闭 `L_physics`，保留 `head_eps / head_t` 与 `L_strain / L_temp`），配套 `_effective_lambda_physics()` 与 `_lp0` 运行名后缀，用于隔离本构损失与共享干路辅助监督的影响。
+
+### 修复
+
+- `diagnose_transformer_dual.py` 将 `phase_rpm_response` 与 `masked_force_zero_leakage` 的精确判零（`== 0.0`）放宽为 `< 1e-5`，消除 CUDA float32 约 `1e-8` 舍入噪声导致的开训诊断误拦。
+- `diagnose_transformer_dual.py` 在 `check_lambda_schedule()` 与 `check_epoch_health()` 中识别显式 `lambda_physics_override == 0.0` 诊断档位，校验 `w_physics == 0` 且 `L_strain / L_temp` 保持激活，同时维持原有 `m2 / m2_ch1` 的 `λ_physics > 0` 严格检查。
+
+### 变更
+
+- `README.md` 升级至 `v3.1.0`，补充 `m2_ch1` / `m2_ch1_lp0` 档位说明与运行命令，并回填已完成的 25% / 50% 少样本 `M0 / M1 / M2` 及 50% `m2_ch1` 实测结果。
+
 ## [3.0.0] - 2026-12-08
 
 ### 新增
@@ -132,7 +148,8 @@
 - 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
 
 <!-- v2.0.1 的比较链接以发布标签为端点。 -->
-[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/v2.0.1...v3.0.0
 [2.0.1]: https://github.com/chunchunson/Physic-Transformer/compare/b001623...v2.0.1
 [2.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/cc6a797...b001623

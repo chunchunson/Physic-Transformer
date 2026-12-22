@@ -163,6 +163,12 @@ ABLATION_SPECS: dict[str, dict] = {
         "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 1,
         "use_phys_ctx": False, "use_phys_heads": True, "use_phys_loss": True,
     },
+    "m2_ch1_lp0": {
+        "ablation_mode": "m2_ch1_lp0", "training_mode": "physics_guided",
+        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 1,
+        "use_phys_ctx": False, "use_phys_heads": True, "use_phys_loss": True,
+        "lambda_physics_override": 0.0,
+    },
 }
 
 HYPERPARAMS = {
@@ -354,7 +360,8 @@ def temp_unit_from_phys(T_abs):
 def get_lambdas(epoch: int) -> dict:
     """物理损失权重。固定值，不随 epoch 变化；禁用物理损失时三项全程为 0。"""
     del epoch
-    if not get_ablation_spec()["use_phys_loss"]:
+    spec = get_ablation_spec()
+    if not spec["use_phys_loss"]:
         return {
             "lambda_data": 1.0,
             "lambda_physics": 0.0,
@@ -364,7 +371,7 @@ def get_lambdas(epoch: int) -> dict:
             "lambda_temp_cont": 0.0,
         }
 
-    lam_p = float(HYPERPARAMS.get("lambda_physics", LAMBDA_PHYSICS))
+    lam_p = _effective_lambda_physics(spec, HYPERPARAMS.get("lambda_physics", LAMBDA_PHYSICS))
     lam_s = float(HYPERPARAMS.get("lambda_strain", LAMBDA_STRAIN))
     lam_t = float(HYPERPARAMS.get("lambda_temp", LAMBDA_TEMP))
     return {
@@ -404,6 +411,12 @@ def get_ablation_spec(mode: str | None = None) -> dict:
     return dict(ABLATION_SPECS[resolve_ablation_mode(ablation_mode=mode)])
 
 
+def _effective_lambda_physics(spec: dict, default: float) -> float:
+    if spec.get("lambda_physics_override") is not None:
+        return float(spec["lambda_physics_override"])
+    return float(default)
+
+
 def set_ablation_mode(mode: str) -> None:
     am = resolve_ablation_mode(ablation_mode=mode)
     HYPERPARAMS["ablation_mode"] = am
@@ -431,9 +444,10 @@ def get_early_stopping_metric(mode: str | None = None) -> str:
 
 
 def _physics_run_tag(mode: str) -> str:
-    if not get_ablation_spec(mode)["use_phys_loss"]:
+    spec = get_ablation_spec(mode)
+    if not spec["use_phys_loss"]:
         return ""
-    text = f"{LAMBDA_PHYSICS:g}".replace(".", "p")
+    text = f"{_effective_lambda_physics(spec, LAMBDA_PHYSICS):g}".replace(".", "p")
     return f"_lp{text}"
 
 
@@ -511,7 +525,7 @@ def print_config_dual() -> None:
     )
     if get_ablation_spec()["use_phys_loss"]:
         print(
-            f"lambda physics={LAMBDA_PHYSICS:g} "
+            f"lambda physics={get_lambdas(1)['lambda_physics']:g} "
             f"strain={LAMBDA_STRAIN:g} temp={LAMBDA_TEMP:g}"
         )
 
