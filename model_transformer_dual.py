@@ -70,6 +70,7 @@ class PINN_Transformer_Dual(nn.Module):
         self.force_in_channels = spec["force_in_channels"]
         self.use_phys_ctx = spec["use_phys_ctx"]
         self.use_phys_heads = spec["use_phys_heads"]
+        self.detach_phys_heads = bool(spec.get("detach_phys_heads", False))
         self.arch_name = str(config.MODEL_ARCH)
         self.context_len = int(config.CONTEXT_LEN_FC)
         self.pred_len = int(config.PRED_LEN_FC)
@@ -299,9 +300,10 @@ class PINN_Transformer_Dual(nn.Module):
         force_pred = effective_anchor + force_delta
         if not self.use_phys_heads:
             return force_pred, None, None, None
-        eps_pred = F.interpolate(self.head_eps(y).transpose(1, 2), size=self.pred_len,
+        y_phys = y.detach() if self.detach_phys_heads else y
+        eps_pred = F.interpolate(self.head_eps(y_phys).transpose(1, 2), size=self.pred_len,
                                  mode="linear", align_corners=False).squeeze(1)
-        T_pred = F.interpolate(self.head_t(y).transpose(1, 2), size=self.pred_len,
+        T_pred = F.interpolate(self.head_t(y_phys).transpose(1, 2), size=self.pred_len,
                                mode="linear", align_corners=False).squeeze(1)
 
         return force_pred, eps_pred, T_pred, self._resolve_edot_kin(batch, force_pred.device, force_pred.dtype)

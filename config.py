@@ -169,6 +169,13 @@ ABLATION_SPECS: dict[str, dict] = {
         "use_phys_ctx": False, "use_phys_heads": True, "use_phys_loss": True,
         "lambda_physics_override": 0.0,
     },
+    "m2_ch1_lp0_det": {
+        "ablation_mode": "m2_ch1_lp0_det", "training_mode": "physics_guided",
+        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 1,
+        "use_phys_ctx": False, "use_phys_heads": True, "use_phys_loss": True,
+        "lambda_physics_override": 0.0,
+        "detach_phys_heads": True,
+    },
 }
 
 HYPERPARAMS = {

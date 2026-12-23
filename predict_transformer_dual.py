@@ -176,6 +176,12 @@ class DualPredictor:
                     f"checkpoint dual.{key}={dual_meta[key]!r} 与 {ckpt_ablation} 规范 {spec[key]!r} 不一致"
                 )
 
+        if bool(dual_meta.get("detach_phys_heads", False)) != bool(spec.get("detach_phys_heads", False)):
+            raise ValueError(
+                f"checkpoint dual.detach_phys_heads={dual_meta.get('detach_phys_heads', False)!r} "
+                f"与 {ckpt_ablation} 规范 {spec.get('detach_phys_heads', False)!r} 不一致"
+            )
+
         need_dual_cal = spec["use_phys_loss"] or (ckpt_frac < 1.0)
         cal_copy = None
         if need_dual_cal:

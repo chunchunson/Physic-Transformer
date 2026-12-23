@@ -10,6 +10,18 @@
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-23
+
+### 新增
+
+- 隔离诊断档位 `m2_ch1_lp0_det`（在 `m2_ch1_lp0` 基础上增加 `detach_phys_heads=True`，仅将 `y.detach()` 传入 `head_eps / head_t`，严格保持与 `m2_ch1_lp0` 一致的模块构造与随机数流）。
+- `diagnose_transformer_dual.py` 新增零 RNG 成本的 `detached_phys_heads_zero_trunk_grad` 计算图梯度截断校验。
+- `predict_transformer_dual.py` 新增 `detach_phys_heads` 检查点元数据校验。
+
+### 变更
+
+- `README.md` 升级至 `v3.2.0`，回填已完成的 50% `m2_ch1_lp0` 实测结果（`tf` 总体 `0.7898 / 4.76 mN`、域内 `0.8064`、未见 6–7 μm `0.7484`、250 ms 未见 `rollout` `-0.548`，证实关闭 `L_physics` 几乎无变化），并补充 `m2_ch1_lp0_det` 档位与运行说明。
+
 ## [3.1.0] - 2026-12-21
 
 ### 新增
@@ -148,7 +160,8 @@
 - 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
 
 <!-- v2.0.1 的比较链接以发布标签为端点。 -->
-[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/v2.0.1...v3.0.0
 [2.0.1]: https://github.com/chunchunson/Physic-Transformer/compare/b001623...v2.0.1

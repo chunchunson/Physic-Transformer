@@ -1,6 +1,6 @@
 # PINN-Transformer 双速率 — TC4 微切削力预测
 
-当前版本 **v3.1.0**（[VERSION](VERSION) · [CHANGELOG.md](CHANGELOG.md)）
+当前版本 **v3.2.0**（[VERSION](VERSION) · [CHANGELOG.md](CHANGELOG.md)）
 
 用双速率力–振信号同时预测 TC4 微切削的主切削力 Fc 和推力 Ft，通过 M0–M2 比较主轴运动学和双分量软物理约束的贡献。
 
@@ -14,7 +14,7 @@
 | 稳态 | 整段稳态滤波后，训练、验证、测试和预测统一按 `Dataset/steady_2s/` 的元数据裁出每个文件的 2 秒段 |
 | 归一化 | Fc、Ft、Vc、Vt 分通道 Min-Max，统计量只来自训练文件的 2 秒段，训练范围映射到 `[-1, 1]`。切深 1–5 μm、转速 800–1500 rpm、进给 1–2 mm/min 分别映射到 `[0, 1]`。切深 6、7 μm 可超出归一化范围 |
 | 解码 | 每块并行查询 1–5 ms 的五个节点并线性插值。未来真实力只用于监督或计分 |
-| 训练档位 | `--ablation-mode {m0,m1,m2,m2_ch1,m2_ch1_lp0}`，默认档位为 M2，`m2_ch1` 与 `m2_ch1_lp0` 为隔离剪枝与诊断消融档位。`--training-mode data_driven` 和 `--training-mode physics_guided` 分别映射到 M0 和 M2，两类参数互斥。无参训练依次运行 M0 与 M2 |
+| 训练档位 | `--ablation-mode {m0,m1,m2,m2_ch1,m2_ch1_lp0,m2_ch1_lp0_det}`，默认档位为 M2，`m2_ch1`、`m2_ch1_lp0` 与 `m2_ch1_lp0_det` 为隔离剪枝与诊断消融档位。`--training-mode data_driven` 和 `--training-mode physics_guided` 分别映射到 M0 和 M2，两类参数互斥。无参训练依次运行 M0 与 M2 |
 | 少样本曲线 | `--train-fraction`（默认 `1.0`，支持 `0.25` / `0.50` 等）与 `--subset-seed`（默认 `42`）。按切深分层、轮内均衡转速与进给，确定性嵌套抽样 25%（7 组）⊂ 50%（15 组）⊂ 100%（29 组），验证集和测试集固定。比例低于 `1.0` 时自动使用子集归一化缓存与零泄露双分量自洽标定，100% 默认路径与 v2.0.1 完全兼容 |
 | 力掩码 | 默认 `FORCE_MASK_P = 0.0`，关闭训练期随机整窗力屏蔽，专注热态跟踪、跨切深外推与滚动预测。保留 `force_valid=False` 接口供 `cold_start` 零样本断传感测试和零泄漏诊断使用 |
 | 温度闭合 | `solve_process_refs` 只用工况和标定系数求解自洽温度及力先验，温度参考和力先验均不依赖实测力 |
@@ -33,6 +33,7 @@
 | M2 + Soft Dual-Component Physics | 主轴四阶谐波 | 尾段一转力均值 | 归一化空间的零值 | 3，相对力、`eps_ctx`、`T_ctx` | 力、应变、温度头，`L_data` + 三项物理损失 | `effective_anchor` |
 | M2_ch1 | 主轴四阶谐波 | 尾段一转力均值 | 归一化空间的零值 | 1，`force_in_channels=1`、`use_phys_ctx=False` | 力、应变、温度头，`L_data` + 三项物理损失 | `effective_anchor` |
 | M2_ch1_lp0 | 主轴四阶谐波 | 尾段一转力均值 | 归一化空间的零值 | 1，`force_in_channels=1`、`use_phys_ctx=False` | 力、应变、温度头，`L_data + L_strain + L_temp`，`λ_physics=0` | `effective_anchor` |
+| M2_ch1_lp0_det | 主轴四阶谐波 | 尾段一转力均值 | 归一化空间的零值 | 1，`force_in_channels=1`、`use_phys_ctx=False` | 力、应变、温度头，`L_data + L_strain + L_temp`，`λ_physics=0`，辅助头输入 `y.detach()` | `effective_anchor` |
 
 M0 与 M1 参数量相同。各档使用归一化工况（含转速）。M0 的固定位置编码和暖态锚点对原始 RPM 不敏感。
 
@@ -157,9 +158,10 @@ python plot_exp_vs_baseline_compare.py
 | M2 | `transformer_dual_v2_m2_c1500p50_r2_lp0p0002` |
 | M2_ch1 | `transformer_dual_v2_m2_ch1_c1500p50_r2_lp0p0002` |
 | M2_ch1_lp0 | `transformer_dual_v2_m2_ch1_lp0_c1500p50_r2_lp0` |
+| M2_ch1_lp0_det | `transformer_dual_v2_m2_ch1_lp0_det_c1500p50_r2_lp0` |
 
 - 检查点和训练日志位于 `checkpoints/{run_name}/`，预测文件为 `predictions/{run_name}/{file_name}_pred_dual_{mode}.npz`。
-- 评估图位于 `results/figures_data/{run_name}/`，报告为 `results/transformer_evaluation_report_dual_v2_{am}_p50[_lp0p0002|_lp0][_{cold_start|rollout}].json`。`{am}` 为 `m0`、`m1`、`m2`、`m2_ch1` 或 `m2_ch1_lp0`，物理引导档位使用 `_lp0p0002`（M2 / M2_ch1）或 `_lp0`（M2_ch1_lp0），`tf` 省略协议后缀。
+- 评估图位于 `results/figures_data/{run_name}/`，报告为 `results/transformer_evaluation_report_dual_v2_{am}_p50[_lp0p0002|_lp0][_{cold_start|rollout}].json`。`{am}` 为 `m0`、`m1`、`m2`、`m2_ch1`、`m2_ch1_lp0` 或 `m2_ch1_lp0_det`，物理引导档位使用 `_lp0p0002`（M2 / M2_ch1）或 `_lp0`（M2_ch1_lp0 / M2_ch1_lp0_det），`tf` 省略协议后缀。
 - 对比图脚本默认读取 M0 与 M2 的 `tf` 预测，写入 `results/figures_data/compare_tf_2s_lp0p0002/`，每个测试文件输出 Fc/Ft 的 `{file_name}_{ch}_tf_overlay.png` 及 `{file_name}_tf_metrics.png`。
 
 ### V3 少样本（25%，seed=42）
@@ -215,21 +217,22 @@ done
 | 100% | 29 | 0.8604 / 3.82 mN | 0.8817 / 3.55 mN | 0.8784 / 3.60 mN | 0.7967 / 0.8700 / 0.8651 |
 
 50%（seed=42）下，`m2_ch1` 域内 10/10 文件胜 3 通道 `m2`，250 ms 未见切深 `rollout` 亦优于 M0 / M1 / M2。
-`m2_ch1_lp0` 待测，用于隔离本构损失与共享干路辅助监督的影响。
+`m2_ch1_lp0` 实测证实关闭 `L_physics` 后结果几乎无变化。`m2_ch1_lp0_det` 待测，在此基础上将 `y.detach()` 传入辅助头，用于隔离共享干路辅助监督的影响。
 
 | 档位（50%） | 全体 tf R² / RMSE | 域内 tf R² | 6–7 μm tf R² | 6–7 μm rollout R²（250 ms） |
 |-------------|-------------------|------------|--------------|-----------------------------|
-| M0 | 0.7282 / 5.43 mN | — | 0.6379 | -0.898 |
-| M1 | 0.8311 / 4.28 mN | — | 0.8196 | -0.645 |
-| M2 | 0.7792 / 4.92 mN | — | 0.7569 | -1.228 |
+| M0 | 0.7282 / 5.43 mN | 0.7644 | 0.6379 | -0.898 |
+| M1 | 0.8311 / 4.28 mN | 0.8357 | 0.8196 | -0.645 |
+| M2 | 0.7792 / 4.92 mN | 0.7882 | 0.7569 | -1.228 |
 | M2_ch1 | 0.7909 / 4.75 mN | 0.8068 | 0.7510 | -0.556 |
-| M2_ch1_lp0（待测） | — | — | — | — |
+| M2_ch1_lp0 | 0.7898 / 4.76 mN | 0.8064 | 0.7484 | -0.548 |
+| M2_ch1_lp0_det（待测） | — | — | — | — |
 
 50% 隔离消融运行命令（seed=42）：
 
 ```bash
 subset=(--train-fraction 0.5 --subset-seed 42)
-for am in m2_ch1 m2_ch1_lp0; do
+for am in m2_ch1 m2_ch1_lp0 m2_ch1_lp0_det; do
     python train_transformer_dual.py --ablation-mode "$am" "${subset[@]}" || break
     for mode in tf rollout; do
         python predict_transformer_dual.py --ablation-mode "$am" --mode "$mode" --split test "${subset[@]}" &&

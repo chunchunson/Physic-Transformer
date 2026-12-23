@@ -402,6 +402,24 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
         model.train(was_training)
         return [_check("backward_loss_finite", False, f"loss={loss.item()}")]
 
+    checks = []
+    if getattr(model, "detach_phys_heads", False) and model.use_phys_heads:
+        upstream = tuple(
+            (name, p) for name, p in model.named_parameters()
+            if p.requires_grad and not name.startswith(("head_eps.", "head_t."))
+        )
+        aux_grads = torch.autograd.grad(
+            eps_u.sum() + T_u.sum(),
+            tuple(p for name, p in upstream),
+            allow_unused=True,
+            retain_graph=True,
+        )
+        leaked = [name for (name, p), g in zip(upstream, aux_grads) if g is not None]
+        checks.append(_check(
+            "detached_phys_heads_zero_trunk_grad", not leaked,
+            f"辅助头梯度泄漏到主干: {leaked[:5]}" if leaked else "head_eps/head_t 已从解码主干 y 截断梯度",
+        ))
+
     loss.backward()
     named = dict(model.named_parameters())
     required = [
@@ -428,7 +446,7 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
     gn_f = float(gn.item()) if torch.is_tensor(gn) else float(gn)
     model.zero_grad(set_to_none=True)
     model.train(was_training)
-    return [
+    return checks + [
         _check("physics_head_modules", model.use_phys_heads or (model.head_eps is None and model.head_t is None),
                f"{model.ablation_mode} 参数量={count_parameters(model):,}"),
         _check("backward_loss_finite", True, f"loss={float(loss.item()):.6f} total={ld.get('total')}"),
