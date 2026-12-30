@@ -147,20 +147,25 @@ def _default_dirs() -> tuple[Path, Path, Path]:
     dd_dir = _REPO / "predictions" / config.get_run_name("data_driven")
     lp_dir = _REPO / "predictions" / config.get_run_name("physics_guided")
     lp_tag = config._physics_run_tag("physics_guided")
-    out_dir = _REPO / "results" / "figures_data" / f"compare_tf_2s{lp_tag}"
+    out_dir = _REPO / "results" / "figures_data" / f"compare_tf_2s{lp_tag}{config._run_id_tag()}"
     return dd_dir, lp_dir, out_dir
 
 
 def main() -> None:
-    dd_def, lp_def, out_def = _default_dirs()
     parser = argparse.ArgumentParser(description="测试集双通道 (Fc/Ft) physics vs data_driven 叠图对比")
-    parser.add_argument("--dd-dir", type=str, default=str(dd_def), help="data_driven 预测目录")
-    parser.add_argument("--lp-dir", type=str, default=str(lp_def), help="physics_guided 预测目录")
-    parser.add_argument("--out-dir", type=str, default=str(out_def), help="对比图输出目录")
+    parser.add_argument("--run-id", type=str, required=True, help="训练结束时打印的运行编号")
+    parser.add_argument("--dd-dir", type=str, default=None, help="data_driven 预测目录，默认按 run-id 查找")
+    parser.add_argument("--lp-dir", type=str, default=None, help="physics_guided 预测目录，默认按 run-id 查找")
+    parser.add_argument("--out-dir", type=str, default=None, help="对比图输出目录，默认带 run-id")
     parser.add_argument("--split-json", type=str, default=str(config.DUAL_SPLIT_JSON))
     args = parser.parse_args()
+    config.set_run_id(args.run_id)
 
-    dd_dir, lp_dir, out_dir = Path(args.dd_dir), Path(args.lp_dir), Path(args.out_dir)
+    dd_dir, lp_dir, out_dir = (
+        Path(given) if given else default
+        for given, default in zip((args.dd_dir, args.lp_dir, args.out_dir), _default_dirs())
+    )
+    config.ensure_new(out_dir)
     _setup_font()
     out_dir.mkdir(parents=True, exist_ok=True)
 

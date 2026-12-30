@@ -19,13 +19,7 @@ import numpy as np
 import torch
 
 import config
-from data_loader_dual import (
-    crop_to_steady_2s,
-    expand_vib_to_model_ratio,
-    infer_ratio,
-    load_dual_channels,
-    load_dual_split,
-)
+from data_loader_dual import DualWindows, load_dual_split
 from data_utils import load_cutting_parameters, strip_abnormal_mark
 from formulas import solve_process_refs
 from model_transformer_dual import PINN_Transformer_Dual
@@ -301,22 +295,6 @@ class DualPredictor:
             "temp_saturated": bool(refs["temp_saturated"]),
         }
 
-    def _extract_vib_window(
-        self,
-        vib: np.ndarray,
-        t_vib: np.ndarray,
-        t_start: float,
-        ratio: int,
-        scaler: FeatureScaler,
-    ) -> Optional[np.ndarray]:
-        """严格因果窗口：按上下文起点 t_start 取 cl*ratio 个振动点（全部位于预测边界 t 之前）。"""
-        vib_i0 = int(np.searchsorted(t_vib, t_start, side="left"))
-        vib_i1 = vib_i0 + self.cl * ratio
-        if vib_i0 < 0 or vib_i1 > len(vib):
-            return None
-        vib_seg = scaler.normalize_vib(vib[vib_i0:vib_i1])
-        return expand_vib_to_model_ratio(vib_seg, ratio, self.vib_r)
-
     def _make_model_batch(
         self,
         ctx_force_norm: np.ndarray,
@@ -380,14 +358,7 @@ class DualPredictor:
         *,
         mode: Literal["tf", "cold_start"],
         file_name: str,
-        t_fc: np.ndarray,
-        force: np.ndarray,
-        t_vib: np.ndarray,
-        vib: np.ndarray,
-        dur_s: float,
-        fs_fc: float,
-        fs_vib: float,
-        ratio: int,
+        windows: DualWindows,
         alpha_p_um: float,
         n_rpm: float,
         v_f_mm_min: float,
@@ -397,15 +368,11 @@ class DualPredictor:
         dt_fc: float,
         scaler: FeatureScaler,
         proc: Dict[str, Any],
-        save_path: Optional[Path],
+        save_path: Path,
     ) -> Optional[Dict[str, Any]]:
-        n_fc, n_vib = len(t_fc), len(t_vib)
+        fs_fc, fs_vib, ratio = windows.fs_fc, windows.fs_vib, windows.ratio
+        n_fc = len(windows.t_fc)
         total = self.cl + self.pl
-        max_start = min(n_fc - total, (n_vib // ratio) - self.cl)
-        if n_fc < total or max_start < 0:
-            print("  文件过短或振动覆盖不足")
-            return None
-
         use_force = mode == "tf"
         zero_ctx = np.zeros((self.cl, 2), dtype=np.float32)
         accum_pred = np.zeros((n_fc, 2), dtype=np.float64)
@@ -415,14 +382,18 @@ class DualPredictor:
         accum_T = np.zeros(n_fc, dtype=np.float64) if has_phys else None
         accum_edot = np.zeros(n_fc, dtype=np.float64) if has_phys else None
         accum_T_ref = np.zeros(n_fc, dtype=np.float64) if has_phys else None
-        starts_used: list[int] = []
+        persist = np.full((n_fc, 2), np.nan)
+        n_blocks = 0
 
-        for start in range(0, max_start + 1, self.stride):
-            vib_model = self._extract_vib_window(vib, t_vib, float(t_fc[start]), ratio, scaler)
+        for start in range(0, n_fc - total + 1, self.stride):
+            vib_model = windows.vib_context(start, scaler)
             if vib_model is None:
                 continue
+            sl = slice(start + self.cl, start + total)
             if use_force:
-                ctx_force_norm = scaler.normalize_force(force[start : start + self.cl]).astype(np.float32)
+                history = windows.force_context(start)
+                ctx_force_norm = scaler.normalize_force(history).astype(np.float32)
+                persist[sl] = history[-1]
             else:
                 ctx_force_norm = zero_ctx
             batch = self._make_model_batch(
@@ -434,7 +405,6 @@ class DualPredictor:
                 force_valid=use_force,
             )
             force_p, eps_p, T_p, edot_p = self.model.forward(batch)
-            sl = slice(start + self.cl, start + total)
             accum_pred[sl] += force_p.squeeze(0).cpu().numpy()
             accum_weight[sl] += 1.0
             if has_phys and eps_p is not None and T_p is not None and edot_p is not None:
@@ -442,9 +412,8 @@ class DualPredictor:
                 accum_T[sl] += T_p.squeeze(0).cpu().numpy()
                 accum_edot[sl] += float(edot_p.reshape(-1)[0].cpu())
                 accum_T_ref[sl] += float(proc["temp_k"])
-            starts_used.append(start)
+            n_blocks += 1
 
-        n_blocks = len(starts_used)
         if n_blocks == 0:
             print("  没有可用窗口")
             return None
@@ -454,14 +423,10 @@ class DualPredictor:
         out_force_norm[valid] = accum_pred[valid] / accum_weight[valid, None]
         out_force = scaler.denormalize_force(out_force_norm)
         out_Fc, out_Ft = out_force[:, 0], out_force[:, 1]
-        tgt_Fc, tgt_Ft = force[:, 0], force[:, 1]
+        tgt_Fc, tgt_Ft = windows.target.T
 
-        persist_Fc = np.full(n_fc, np.nan, dtype=np.float64)
-        persist_Ft = np.full(n_fc, np.nan, dtype=np.float64)
+        persist_Fc, persist_Ft = persist.T
         if use_force:
-            for start in starts_used:
-                persist_Fc[start + self.cl : start + total] = force[start + self.cl - 1, 0]
-                persist_Ft[start + self.cl : start + total] = force[start + self.cl - 1, 1]
             m_fc = _channel_metrics(tgt_Fc[valid], out_Fc[valid], persist_Fc[valid])
             m_ft = _channel_metrics(tgt_Ft[valid], out_Ft[valid], persist_Ft[valid])
         else:
@@ -480,12 +445,6 @@ class DualPredictor:
         delta_r2 = float(r2 - persist_r2) if np.isfinite(r2) and np.isfinite(persist_r2) else float("nan")
         rmse_persist = float(0.5 * (m_fc["rmse_persist"] + m_ft["rmse_persist"])) if use_force else float("nan")
 
-        if save_path is None:
-            save_dir = config.get_predictions_dir(_REPO_ROOT)
-            save_dir.mkdir(parents=True, exist_ok=True)
-            save_path = save_dir / f"{file_name}_pred_dual_{mode}.npz"
-        save_path = Path(save_path)
-
         payload: Dict[str, Any] = dict(
             Fc_pred=out_Fc,
             Fc_target=tgt_Fc,
@@ -493,7 +452,7 @@ class DualPredictor:
             Ft_target=tgt_Ft,
             Fc_prior=np.float64(proc["p_mech_n"][0]),
             Ft_prior=np.float64(proc["p_mech_n"][1]),
-            time=t_fc,
+            time=windows.t_fc,
             eval_mask=valid,
             alpha_p=np.float32(alpha_p_um),
             file_name=np.asarray(file_name, dtype=object),
@@ -512,7 +471,7 @@ class DualPredictor:
             vib_ratio_model=np.int32(self.vib_r),
             n_blocks=np.int32(n_blocks),
             segment=np.asarray("steady_2s", dtype=object),
-            segment_duration_s=np.float32(dur_s),
+            segment_duration_s=np.float32(windows.duration),
             rmse=np.float32(rmse),
             mape=np.float32(mape),
             r2=np.float32(r2),
@@ -607,14 +566,7 @@ class DualPredictor:
         self,
         *,
         file_name: str,
-        t_fc: np.ndarray,
-        force: np.ndarray,
-        t_vib: np.ndarray,
-        vib: np.ndarray,
-        dur_s: float,
-        fs_fc: float,
-        fs_vib: float,
-        ratio: int,
+        windows: DualWindows,
         alpha_p_um: float,
         n_rpm: float,
         v_f_mm_min: float,
@@ -624,10 +576,11 @@ class DualPredictor:
         dt_fc: float,
         scaler: FeatureScaler,
         proc: Dict[str, Any],
-        save_path: Optional[Path],
+        save_path: Path,
     ) -> Optional[Dict[str, Any]]:
         """独立非重叠多步滚动（锁定起点实测锚点，50 块 = 250 ms，仅按步长汇总指标）。"""
-        n_fc = len(t_fc)
+        fs_fc, fs_vib, ratio = windows.fs_fc, windows.fs_vib, windows.ratio
+        n_fc = len(windows.t_fc)
         horizon = ROLLOUT_STEPS * self.pl
         if n_fc < self.cl + horizon:
             print("  文件过短，无法完成 250 ms 滚动")
@@ -646,7 +599,7 @@ class DualPredictor:
             ok = True
             for step_i in range(ROLLOUT_STEPS):
                 block_start = origin + step_i * self.pl
-                vm = self._extract_vib_window(vib, t_vib, float(t_fc[block_start]), ratio, scaler)
+                vm = windows.vib_context(block_start, scaler)
                 if vm is None:
                     ok = False
                     break
@@ -654,12 +607,13 @@ class DualPredictor:
             if not ok:
                 continue
 
-            buf_norm = scaler.normalize_force(force[origin : origin + self.cl]).astype(np.float32)
+            history = windows.force_context(origin)
+            buf_norm = scaler.normalize_force(history).astype(np.float32)
             origin_anchor_norm, rev_samples_used = self._compute_origin_anchor(buf_norm, n_rpm, fs_fc)
             origin_anchor_n = scaler.denormalize_force(
                 origin_anchor_norm.squeeze(0).cpu().numpy()
             ).reshape(2).astype(np.float64)
-            origin_last_n = force[origin + self.cl - 1].astype(np.float64)
+            origin_last_n = history[-1]
 
             origin_preds_n = np.zeros((ROLLOUT_STEPS, self.pl, 2), dtype=np.float64)
             origin_tgts_n = np.zeros((ROLLOUT_STEPS, self.pl, 2), dtype=np.float64)
@@ -677,7 +631,7 @@ class DualPredictor:
                 buf_norm = np.concatenate([buf_norm[self.pl :], force_p_norm], axis=0)
                 origin_preds_n[step_i] = scaler.denormalize_force(force_p_norm)
                 sl = slice(origin + self.cl + step_i * self.pl, origin + self.cl + (step_i + 1) * self.pl)
-                origin_tgts_n[step_i] = force[sl]
+                origin_tgts_n[step_i] = windows.target[sl]
 
             origins.append(origin)
             pred_list.append(origin_preds_n)
@@ -717,12 +671,6 @@ class DualPredictor:
                 "persist_anchor_Ft": float(lead_arrays[f"lead{lead}_persist_anchor_rmse_Ft"]),
             }
 
-        if save_path is None:
-            save_dir = config.get_predictions_dir(_REPO_ROOT)
-            save_dir.mkdir(parents=True, exist_ok=True)
-            save_path = save_dir / f"{file_name}_pred_dual_rollout.npz"
-        save_path = Path(save_path)
-
         np.savez(
             save_path,
             pred_blocks=pred_blocks,
@@ -745,7 +693,7 @@ class DualPredictor:
             rollout_steps=np.int32(ROLLOUT_STEPS),
             rev_samples_used=np.int32(rev_samples_used),
             segment=np.asarray("steady_2s", dtype=object),
-            segment_duration_s=np.float32(dur_s),
+            segment_duration_s=np.float32(windows.duration),
             **lead_arrays,
         )
 
@@ -763,6 +711,10 @@ class DualPredictor:
             "save_path": str(save_path),
         }
 
+    @staticmethod
+    def _default_save_path(file_name: str, mode: Mode) -> Path:
+        return config.get_predictions_dir(_REPO_ROOT) / f"{file_name}_pred_dual_{mode}.npz"
+
     @torch.no_grad()
     def predict_file(
         self,
@@ -770,14 +722,13 @@ class DualPredictor:
         mode: Mode = "tf",
         save_path: Optional[Path] = None,
     ) -> Optional[Dict[str, Any]]:
+        save_path = Path(save_path) if save_path is not None else self._default_save_path(file_name, mode)
+        config.ensure_new(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"\n预测：{file_name}（ablation={self.model.ablation_mode}, mode={mode}）")
         scaler = self._ensure_scaler()
-        t_fc, force, t_vib, vib, fs_fc, fs_vib = load_dual_channels(self.data_dir, file_name)
-        t_fc, force, t_vib, vib, dur_s = crop_to_steady_2s(file_name, t_fc, force, t_vib, vib)
-        n_fc, n_vib = len(t_fc), len(t_vib)
-        print(f"  2s稳态段 dur={dur_s:.4f}s, n_fc={n_fc}, n_vib={n_vib}")
-
-        ratio = infer_ratio(fs_fc, fs_vib, n_fc, n_vib)
+        windows = DualWindows(self.data_dir, file_name, self.cl)
+        print(f"  2s稳态段 dur={windows.duration:.4f}s, n_fc={len(windows.t_fc)}")
         cutting_params = load_cutting_parameters(Path(config.CUTTING_PARAMS_FILE))
         key = file_name if file_name in cutting_params else strip_abnormal_mark(file_name)
         alpha_p_um = float(cutting_params[key]["alpha_p"])
@@ -786,15 +737,13 @@ class DualPredictor:
         alpha_p_norm = float(scaler.normalize_alpha_p(alpha_p_um))
         n_rpm_norm = float(scaler.normalize_n_rpm(n_rpm))
         v_f_norm = float(scaler.normalize_v_f(v_f_mm_min))
-        dt_fc = float(np.median(np.diff(t_fc))) if n_fc > 1 else 1.0 / fs_fc
         proc = self._file_process_refs(alpha_p_um, n_rpm, v_f_mm_min, scaler)
 
         common = dict(
-            file_name=file_name, t_fc=t_fc, force=force, t_vib=t_vib, vib=vib,
-            dur_s=dur_s, fs_fc=fs_fc, fs_vib=fs_vib, ratio=ratio,
+            file_name=file_name, windows=windows,
             alpha_p_um=alpha_p_um, n_rpm=n_rpm, v_f_mm_min=v_f_mm_min,
             alpha_p_norm=alpha_p_norm, n_rpm_norm=n_rpm_norm, v_f_norm=v_f_norm,
-            dt_fc=dt_fc, scaler=scaler, proc=proc, save_path=save_path,
+            dt_fc=windows.dt_fc, scaler=scaler, proc=proc, save_path=save_path,
         )
         if mode in ("tf", "cold_start"):
             return self._predict_tf_or_cold(mode=mode, **common)
@@ -806,6 +755,9 @@ class DualPredictor:
         split = load_dual_split()
         if split_name not in split:
             raise KeyError(f"未知划分: {split_name}")
+        # 先检查全部文件，避免预测到一半才发现同名结果。
+        for fn in split[split_name]:
+            config.ensure_new(self._default_save_path(fn, mode))
         results = [r for fn in split[split_name] if (r := self.predict_file(fn, mode=mode))]
         if not results:
             return results
@@ -846,7 +798,9 @@ def main() -> None:
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     parser.add_argument("--split", choices=["val", "test"], default="test")
     parser.add_argument("--file", type=str, default=None)
+    parser.add_argument("--run-id", type=str, required=True, help="训练结束时打印的运行编号")
     args = parser.parse_args()
+    config.set_run_id(args.run_id)
 
     explicit_ablation: Optional[str] = None
     if args.ablation_mode is not None or args.training_mode is not None:

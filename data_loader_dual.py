@@ -3,7 +3,7 @@
 data_loader_dual.py — Processed_dual 双速率 c/t 双通道滑窗 Dataset / DataLoader
 
 通道顺序：
-  - force_ctx [B, 1500, 2] / force_tgt [B, 500, 2]：第 0 维 Fc (Fz)，第 1 维 Ft (Fx)
+  - force_ctx [B, 1500, 2] / force_tgt [B, 50, 2]：第 0 维 Fc (Fz)，第 1 维 Ft (Fx)
   - vib_ctx   [B, 3000, 2]：第 0 维 Vc (vib_x)，第 1 维 Vt (vib_z)
 """
 
@@ -27,6 +27,7 @@ from data_utils import (
     strip_abnormal_mark,
 )
 from formulas import solve_process_refs, window_physics_refs
+from process_dualrate import filter_history
 from scaler import FORCE_CHANNELS, VIB_CHANNELS, FeatureScaler
 
 FORCE_NPZ_KEYS: Dict[str, str] = {
@@ -176,14 +177,18 @@ def dual_npz_path(data_dir: Path, file_name: str) -> Path:
 def load_dual_channels(
     data_dir: Path, file_name: str
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
-    """读取 c/t 四通道，返回 (t_fc, force[N_fc,2]=(Fc,Ft), t_vib, vib[N_vib,2]=(Vc,Vt), fs_fc, fs_vib)。"""
-    d = np.load(dual_npz_path(data_dir, file_name))
+    """读取离线平滑通道，供训练集归一化和物理标定使用。"""
+    with np.load(dual_npz_path(data_dir, file_name)) as d:
+        return _read_channels(d)
+
+
+def _read_channels(d, suffix: str = ""):
     t_fc = np.asarray(d["t_fc"], dtype=np.float64)
-    fc = np.asarray(d[FORCE_NPZ_KEYS["Fc"]], dtype=np.float64)
-    ft = np.asarray(d[FORCE_NPZ_KEYS["Ft"]], dtype=np.float64)
+    fc = np.asarray(d[FORCE_NPZ_KEYS["Fc"] + suffix], dtype=np.float64)
+    ft = np.asarray(d[FORCE_NPZ_KEYS["Ft"] + suffix], dtype=np.float64)
     t_vib = np.asarray(d["t_vib"], dtype=np.float64)
-    vc = np.asarray(d[VIB_NPZ_KEYS["Vc"]], dtype=np.float64)
-    vt = np.asarray(d[VIB_NPZ_KEYS["Vt"]], dtype=np.float64)
+    vc = np.asarray(d[VIB_NPZ_KEYS["Vc"] + suffix], dtype=np.float64)
+    vt = np.asarray(d[VIB_NPZ_KEYS["Vt"] + suffix], dtype=np.float64)
     fs_fc = float(np.asarray(d["fs_fc"]).reshape(-1)[0])
     fs_vib = float(np.asarray(d["fs_vib"]).reshape(-1)[0])
 
@@ -337,6 +342,42 @@ def expand_vib_to_model_ratio(vib_seg: np.ndarray, ratio: int, target_r: int) ->
     raise ValueError(f"暂不支持 vib_ratio={ratio} → model_r={target_r}")
 
 
+class DualWindows:
+    """训练和推理共用同一预测边界。原始通道只生成历史输入，平滑力只作标签。"""
+
+    def __init__(self, data_dir: Path, file_name: str, context_len: int, *, crop_steady_2s=True):
+        with np.load(dual_npz_path(data_dir, file_name)) as d:
+            t_fc, self.raw_force, t_vib, self.raw_vib, self.fs_fc, self.fs_vib = _read_channels(d, "_raw")
+            target = np.column_stack([d[k] for k in FORCE_NPZ_KEYS.values()])
+
+        self.cl = context_len
+        self.ratio = infer_ratio(self.fs_fc, self.fs_vib, len(t_fc), len(t_vib))
+        # 只限制样本起点和标签范围，保留 2 s 之前已有的原始数据用于预热。
+        self.offset, stop = 0, len(t_fc)
+        if crop_steady_2s:
+            t0, t1 = steady_2s_window_s(file_name)
+            self.offset = int(np.searchsorted(t_fc, t0))
+            stop = int(np.searchsorted(t_fc, t1, side="right"))
+            self.duration = t1 - t0
+        self.t_fc = t_fc[self.offset:stop]
+        self.target = target[self.offset:stop]
+        self.dt_fc = float(np.median(np.diff(self.t_fc))) if len(self.t_fc) > 1 else 1.0 / self.fs_fc
+        # 排除与预测起点同刻的振动点，容忍时标相减造成的浮点误差。
+        self.vib_edges = np.searchsorted(t_vib, self.t_fc - 1e-9)
+
+    def force_context(self, start: int) -> np.ndarray:
+        end = self.offset + start + self.cl
+        return filter_history(self.raw_force, end, self.cl, self.fs_fc, force=True)
+
+    def vib_context(self, start: int, scaler: FeatureScaler) -> Optional[np.ndarray]:
+        end = self.vib_edges[start + self.cl]
+        length = self.cl * self.ratio
+        if end - self.vib_edges[start] != length:
+            return None
+        x = filter_history(self.raw_vib, end, length, self.fs_vib, force=False)
+        return expand_vib_to_model_ratio(scaler.normalize_vib(x), self.ratio, config.VIB_RATIO_MODEL)
+
+
 class DualSeq2SeqDataset(Dataset):
     """力时间轴滑窗（双通道 Fc/Ft + 双通道 Vc/Vt）。未来力只作标签；振动只对齐上下文。"""
 
@@ -392,18 +433,9 @@ class DualSeq2SeqDataset(Dataset):
         file_name: str,
         cutting_params: Dict[str, Dict[str, float]],
     ) -> List[Dict]:
-        t_fc, force, t_vib, vib, fs_fc, fs_vib = load_dual_channels(self.data_dir, file_name)
-        if len(t_fc) < self.total_len:
-            return []
-
-        if self.crop_steady_2s:
-            t_fc, force, t_vib, vib, _ = crop_to_steady_2s(file_name, t_fc, force, t_vib, vib)
-            if len(t_fc) < self.total_len:
-                return []
-
-        n_fc, n_vib = len(t_fc), len(t_vib)
-        ratio = infer_ratio(fs_fc, fs_vib, n_fc, n_vib)
-        max_start = min(n_fc - self.total_len, (n_vib // ratio) - self.context_len)
+        windows = DualWindows(self.data_dir, file_name, self.context_len, crop_steady_2s=self.crop_steady_2s)
+        t_fc, fs_fc, fs_vib, ratio = windows.t_fc, windows.fs_fc, windows.fs_vib, windows.ratio
+        max_start = len(t_fc) - self.total_len
         if max_start < 0:
             return []
 
@@ -414,7 +446,6 @@ class DualSeq2SeqDataset(Dataset):
         n_rpm = float(params["n"])
         v_f = float(params["v_f"])
         exp_group = experiment_stem(file_name)
-        dt_fc = float(np.median(np.diff(t_fc))) if n_fc > 1 else 1.0 / fs_fc
         target_r = int(config.VIB_RATIO_MODEL)
         cl = self.context_len
 
@@ -428,22 +459,12 @@ class DualSeq2SeqDataset(Dataset):
 
         out: List[Dict] = []
         for start in range(0, max_start + 1, self.slide_step):
-            end = start + self.total_len
-            if end > n_fc:
+            vib_model = windows.vib_context(start, self.scaler)
+            if vib_model is None:
                 continue
-            vib_i0 = int(np.searchsorted(t_vib, t_fc[start], side="left"))
-            vib_i1 = vib_i0 + cl * ratio
-            if vib_i0 < 0 or vib_i1 > n_vib:
-                continue
-
-            vib_seg = self.scaler.normalize_vib(vib[vib_i0:vib_i1])
-            vib_model = expand_vib_to_model_ratio(vib_seg, ratio, target_r)
-            if len(vib_model) != cl * target_r:
-                continue
-
-            seg_force = self.scaler.normalize_force(force[start:end]).astype(np.float32)
-            ctx_force = seg_force[:cl]   # [cl, 2]: (Fc, Ft)
-            tgt_force = seg_force[cl:]   # [pl, 2]: (Fc, Ft)
+            ctx_force = self.scaler.normalize_force(windows.force_context(start)).astype(np.float32)
+            target = windows.target[start + cl : start + self.total_len]
+            tgt_force = self.scaler.normalize_force(target).astype(np.float32)
 
             out.append(
                 {
@@ -461,7 +482,7 @@ class DualSeq2SeqDataset(Dataset):
                     "n_rpm_norm": np.float32(self.scaler.normalize_n_rpm(n_rpm)),
                     "v_f": np.float32(self.scaler.normalize_v_f(v_f)),
                     "v_f_mm_min": np.float32(v_f),
-                    "dt": np.float32(dt_fc),
+                    "dt": np.float32(windows.dt_fc),
                     "fs_fc": np.float32(fs_fc),
                     "fs_vib": np.float32(fs_vib),
                     "vib_ratio": np.int64(ratio),
@@ -469,7 +490,7 @@ class DualSeq2SeqDataset(Dataset):
                     "file_name": file_name,
                     "experiment_group": exp_group,
                     "start_idx": int(start),
-                    "vib_start_idx": int(vib_i0),
+                    "vib_start_idx": int(windows.vib_edges[start] - windows.vib_edges[0]),
                 }
             )
         return out

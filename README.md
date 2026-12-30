@@ -1,6 +1,6 @@
 # PINN-Transformer 双速率 — TC4 微切削力预测
 
-当前版本 **v3.2.0**（[VERSION](VERSION) · [CHANGELOG.md](CHANGELOG.md)）
+当前版本 **v3.3.0**（[VERSION](VERSION) · [CHANGELOG.md](CHANGELOG.md)）
 
 用双速率力–振信号同时预测 TC4 微切削的主切削力 Fc 和推力 Ft，通过 M0–M2 比较主轴运动学和双分量软物理约束的贡献。
 
@@ -11,11 +11,11 @@
 | c/t 两路 | c 路为 Fc = Fz、Vc = vib_x，t 路为 Ft = Fx、Vt = vib_z。张量末维固定为力 `[Fc, Ft]`、振动 `[Vc, Vt]` |
 | 窗口 | 力 10 kHz，1500 点上下文（0.15 s）→ 50 点预测（5 ms）。训练滑窗步长为 101 点，验证及单块推理步长为 50 点 |
 | 振动 | 原生振动 20 kHz，模型内 `VIB_RATIO_MODEL = 2`。原生比率为 1 时按零阶保持重复到 2 |
-| 稳态 | 整段稳态滤波后，训练、验证、测试和预测统一按 `Dataset/steady_2s/` 的元数据裁出每个文件的 2 秒段 |
+| 稳态 | 按 `Dataset/steady_2s/` 确定 2 秒段。力和振动输入逐窗独立滤波，预测起点及之后的样本不参与该窗输入 |
 | 归一化 | Fc、Ft、Vc、Vt 分通道 Min-Max，统计量只来自训练文件的 2 秒段，训练范围映射到 `[-1, 1]`。切深 1–5 μm、转速 800–1500 rpm、进给 1–2 mm/min 分别映射到 `[0, 1]`。切深 6、7 μm 可超出归一化范围 |
 | 解码 | 每块并行查询 1–5 ms 的五个节点并线性插值。未来真实力只用于监督或计分 |
 | 训练档位 | `--ablation-mode {m0,m1,m2,m2_ch1,m2_ch1_lp0,m2_ch1_lp0_det}`，默认档位为 M2，`m2_ch1`、`m2_ch1_lp0` 与 `m2_ch1_lp0_det` 为隔离剪枝与诊断消融档位。`--training-mode data_driven` 和 `--training-mode physics_guided` 分别映射到 M0 和 M2，两类参数互斥。无参训练依次运行 M0 与 M2 |
-| 少样本曲线 | `--train-fraction`（默认 `1.0`，支持 `0.25` / `0.50` 等）与 `--subset-seed`（默认 `42`）。按切深分层、轮内均衡转速与进给，确定性嵌套抽样 25%（7 组）⊂ 50%（15 组）⊂ 100%（29 组），验证集和测试集固定。比例低于 `1.0` 时自动使用子集归一化缓存与零泄露双分量自洽标定，100% 默认路径与 v2.0.1 完全兼容 |
+| 少样本曲线 | `--train-fraction`（默认 `1.0`，支持 `0.25` / `0.50` 等）与 `--subset-seed`（默认 `42`）。按切深分层、轮内均衡转速与进给，确定性嵌套抽样 25%（7 组）⊂ 50%（15 组）⊂ 100%（29 组），验证集和测试集固定。比例低于 `1.0` 时自动使用子集归一化缓存与零泄露双分量自洽标定 |
 | 力掩码 | 默认 `FORCE_MASK_P = 0.0`，关闭训练期随机整窗力屏蔽，专注热态跟踪、跨切深外推与滚动预测。保留 `force_valid=False` 接口供 `cold_start` 零样本断传感测试和零泄漏诊断使用 |
 | 温度闭合 | `solve_process_refs` 只用工况和标定系数求解自洽温度及力先验，温度参考和力先验均不依赖实测力 |
 | 推理协议 | `tf` 每块刷新实测力，`cold_start` 全程无实测力输入，`rollout` 从实测上下文启动并递推 250 ms。三者均使用各块的因果振动上下文 |
@@ -37,7 +37,7 @@
 
 M0 与 M1 参数量相同。各档使用归一化工况（含转速）。M0 的固定位置编码和暖态锚点对原始 RPM 不敏感。
 
-验证按文件计算 Fc/Ft 的 R²、RMSE（N）及 persistence 基线，再跨文件平均。Persistence 将每块上下文末值保持到预测段末。`pooled_val_r2` 将全部有效验证点拼接后分通道计算 R²，再取两通道均值，分别写入 `training_history.json` 的 `val_pooled_r2_scores` 和 `diagnosis_epoch.jsonl` 的 `pooled_val_r2`。旧的 `diagnosis_epoch.jsonl` 在第 1 轮前清除。
+验证按文件计算 Fc/Ft 的 R²、RMSE（N）及 persistence 基线，再跨文件平均。Persistence 将每块上下文末值保持到预测段末。`pooled_val_r2` 将全部有效验证点拼接后分通道计算 R²，再取两通道均值，分别写入 `training_history.json` 的 `val_pooled_r2_scores` 和 `diagnosis_epoch.jsonl` 的 `pooled_val_r2`。
 
 ## 数据从哪来
 
@@ -60,6 +60,10 @@ Dataset/Data_raw/data/Data_cutting/ + Dataset/Data_raw/data/data_vibration/
 `process_dualrate.py` 按整段稳态窗裁切 aligned NPZ，在原采样率上分别滤波。两路力均为 Hampel → 100 Hz Butterworth 低通 → SavGol。两路振动默认是 Hampel → Butterworth 低通，目标 5000 Hz，上限为 0.45 倍 Nyquist（20 kHz 采样时约 4500 Hz）。
 
 `*_dual.npz` 写入 `t_fc, Fx, Fz, t_vib, vib_x, vib_z`，四路未滤波信号 `Fx_raw, Fz_raw, vib_x_raw, vib_z_raw`，以及 `fs_fc, fs_vib`。两条时间轴以整段稳态起点为零。整段约 5.3–141.5 s，2 秒窗按 Fx 的局部变异系数选取，从 `Dataset/steady_2s/*_steady_meta.json` 读取并换算到该时间轴。
+
+**P0 历史输入** 训练、验证和预测从 `*_dual.npz` 的四路 `*_raw` 取数。每个预测起点向前取 150 ms，可再借用此前最多 100 ms 的真实数据预热。先在这段历史内做 Hampel，再使用默认双向低通和力通道 SG 的等效权重（中心两侧各 50 ms）。边界截断后按剩余权重和归一化，只送入最后 150 ms。预热不足时保留完整样本，输入或标签不完整时跳过。
+
+离线平滑力继续用作标签，训练集归一化与物理标定沿用原流程。末值基线取历史窗最后一个滤波值。`rollout` 只在起点读取实测力，之后回填预测力并逐块更新振动。P0 的检查点、预测和评估报告名包含 `_p0_`，下文旧版实测分数不代表 P0 的重训结果。
 
 7 个未进入 `Processed_dual` 的试次记在 `Dataset/abnormal_remeasure_list.json`，参数表标为 `abnormal=True`。
 
@@ -121,7 +125,7 @@ c/t 两路拼接 → 共享 2 层 Transformer Encoder → memory [B, 150, 96]
 
 ## 命令与输出
 
-准备好数据和划分后，从仓库根目录运行。独立诊断写入 `results/diagnosis_preflight.json`，训练在对应检查点目录写入开训诊断。诊断按档位检查原始 RPM 响应和屏蔽窗口的零泄漏。
+准备好数据和划分后，从仓库根目录运行。独立诊断写入 `results/diagnosis_preflight_{日期时间}.json`，训练在对应检查点目录写入开训诊断。诊断按档位检查原始 RPM 响应和屏蔽窗口的零泄漏。
 
 ```bash
 python process_dualrate.py
@@ -131,16 +135,19 @@ python diagnose_transformer_dual.py --ablation-mode m2
 
 无参运行 `python train_transformer_dual.py` 依次训练 M0 与 M2。完整消融可按下例训练三档并评估。`tf` 和 `rollout` 为主要协议，`cold_start` 用于零样本断传感压力测试。
 
+**运行编号** 训练默认用当前日期时间作编号（如 `20261230-035100`），结束时打印。预测、评估和对比图必须用 `--run-id` 指定编号。各档分开训练时应共用一个编号，评估才能找到同组 M0 基线。检查点目录、预测文件、评估报告或对比图目录已存在时，程序报错停止，不会覆盖。没有编号的旧检查点可用 `--checkpoint` 指定路径，再用 `--run-id` 给新预测命名。
+
 ```bash
+run_id=$(date +%Y%m%d-%H%M%S)
 for am in m0 m1 m2; do
-    python train_transformer_dual.py --ablation-mode "$am" || break
+    python train_transformer_dual.py --ablation-mode "$am" --run-id "$run_id" || break
     for mode in tf rollout cold_start; do
-        python predict_transformer_dual.py --ablation-mode "$am" --mode "$mode" --split test &&
-            python evaluate_transformer_dual.py --ablation-mode "$am" --mode "$mode"
+        python predict_transformer_dual.py --ablation-mode "$am" --mode "$mode" --split test --run-id "$run_id" &&
+            python evaluate_transformer_dual.py --ablation-mode "$am" --mode "$mode" --run-id "$run_id"
     done
 done
 
-python plot_exp_vs_baseline_compare.py
+python plot_exp_vs_baseline_compare.py --run-id "$run_id"
 ```
 
 | 协议 | 可用力历史 | 评估口径 |
@@ -151,25 +158,27 @@ python plot_exp_vs_baseline_compare.py
 
 `tf` 和 `cold_start` 按 `eval_mask` 计分。`rollout` 按完整起点和指定提前量计分。预测可用 `--split val` 导出验证文件，评估脚本读取测试集划分。
 
-| 档位 | 默认运行名 `{run_name}` |
+完整运行名 `{run_name}` 为下表名称加 `_{run_id}`，例如 `transformer_dual_v2_p0_m0_c1500p50_r2_20261230-035100`。
+
+| 档位 | 运行名（不含编号） |
 |------|-------------------------|
-| M0 | `transformer_dual_v2_m0_c1500p50_r2` |
-| M1 | `transformer_dual_v2_m1_c1500p50_r2` |
-| M2 | `transformer_dual_v2_m2_c1500p50_r2_lp0p0002` |
-| M2_ch1 | `transformer_dual_v2_m2_ch1_c1500p50_r2_lp0p0002` |
-| M2_ch1_lp0 | `transformer_dual_v2_m2_ch1_lp0_c1500p50_r2_lp0` |
-| M2_ch1_lp0_det | `transformer_dual_v2_m2_ch1_lp0_det_c1500p50_r2_lp0` |
+| M0 | `transformer_dual_v2_p0_m0_c1500p50_r2` |
+| M1 | `transformer_dual_v2_p0_m1_c1500p50_r2` |
+| M2 | `transformer_dual_v2_p0_m2_c1500p50_r2_lp0p0002` |
+| M2_ch1 | `transformer_dual_v2_p0_m2_ch1_c1500p50_r2_lp0p0002` |
+| M2_ch1_lp0 | `transformer_dual_v2_p0_m2_ch1_lp0_c1500p50_r2_lp0` |
+| M2_ch1_lp0_det | `transformer_dual_v2_p0_m2_ch1_lp0_det_c1500p50_r2_lp0` |
 
 - 检查点和训练日志位于 `checkpoints/{run_name}/`，预测文件为 `predictions/{run_name}/{file_name}_pred_dual_{mode}.npz`。
-- 评估图位于 `results/figures_data/{run_name}/`，报告为 `results/transformer_evaluation_report_dual_v2_{am}_p50[_lp0p0002|_lp0][_{cold_start|rollout}].json`。`{am}` 为 `m0`、`m1`、`m2`、`m2_ch1`、`m2_ch1_lp0` 或 `m2_ch1_lp0_det`，物理引导档位使用 `_lp0p0002`（M2 / M2_ch1）或 `_lp0`（M2_ch1_lp0 / M2_ch1_lp0_det），`tf` 省略协议后缀。
-- 对比图脚本默认读取 M0 与 M2 的 `tf` 预测，写入 `results/figures_data/compare_tf_2s_lp0p0002/`，每个测试文件输出 Fc/Ft 的 `{file_name}_{ch}_tf_overlay.png` 及 `{file_name}_tf_metrics.png`。
+- 评估图位于 `results/figures_data/{run_name}/`，报告为 `results/transformer_evaluation_report_dual_v2_p0_{am}_p50[_lp0p0002|_lp0]_{run_id}[_{cold_start|rollout}].json`。`{am}` 为 `m0`、`m1`、`m2`、`m2_ch1`、`m2_ch1_lp0` 或 `m2_ch1_lp0_det`，物理引导档位使用 `_lp0p0002`（M2 / M2_ch1）或 `_lp0`（M2_ch1_lp0 / M2_ch1_lp0_det），`tf` 省略协议后缀。
+- 对比图脚本默认读取 M0 与 M2 的 `tf` 预测，写入 `results/figures_data/compare_tf_2s_lp0p0002_{run_id}/`，每个测试文件输出 Fc/Ft 的 `{file_name}_{ch}_tf_overlay.png` 及 `{file_name}_tf_metrics.png`。
 
 ### V3 少样本（25%，seed=42）
 
 按 M0、M1、M2 顺序训练，再分别预测和评估 `tf` 与 `rollout`。运行 50% 时只需把 `0.25` 改为 `0.50`。
 
 ```bash
-subset=(--train-fraction 0.25 --subset-seed 42)
+subset=(--train-fraction 0.25 --subset-seed 42 --run-id "$(date +%Y%m%d-%H%M%S)")
 for am in m0 m1 m2; do
     python train_transformer_dual.py --ablation-mode "$am" "${subset[@]}" || break
     for mode in tf rollout; do
@@ -179,7 +188,7 @@ for am in m0 m1 m2; do
 done
 ```
 
-当 `train_fraction < 1.0` 时，运行名与评估报告名在物理权重后缀 `_lp0p0002` / `_lp0`（如有）和协议后缀（如有）之前加入 `_f{frac}_s{seed}`，如 `_f0p25_s42`、`_f0p5_s42`。25% 的运行名示例为 `transformer_dual_v2_m0_c1500p50_r2_f0p25_s42` 和 `transformer_dual_v2_m2_c1500p50_r2_f0p25_s42_lp0p0002`。独立开训诊断使用相同子集参数，写入 `results/diagnosis_preflight_f0p25_s42.json`。
+当 `train_fraction < 1.0` 时，运行名与评估报告名在物理权重后缀 `_lp0p0002` / `_lp0`（如有）和协议后缀（如有）之前加入 `_f{frac}_s{seed}`，如 `_f0p25_s42`、`_f0p5_s42`。25% 的运行名示例为 `transformer_dual_v2_p0_m0_c1500p50_r2_f0p25_s42` 和 `transformer_dual_v2_p0_m2_c1500p50_r2_f0p25_s42_lp0p0002`。独立开训诊断使用相同子集参数，写入 `results/diagnosis_preflight_f0p25_s42_{日期时间}.json`。以上名称均省略了末尾的运行编号。
 
 ## 双通道测试结果（100% 已验证基线 + V3 少样本学习曲线）
 
@@ -231,7 +240,7 @@ done
 50% 隔离消融运行命令（seed=42）：
 
 ```bash
-subset=(--train-fraction 0.5 --subset-seed 42)
+subset=(--train-fraction 0.5 --subset-seed 42 --run-id "$(date +%Y%m%d-%H%M%S)")
 for am in m2_ch1 m2_ch1_lp0 m2_ch1_lp0_det; do
     python train_transformer_dual.py --ablation-mode "$am" "${subset[@]}" || break
     for mode in tf rollout; do

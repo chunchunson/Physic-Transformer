@@ -10,7 +10,6 @@ import io
 import json
 import math
 import random
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -324,14 +323,9 @@ def train(*, skip_diagnose: bool = False) -> None:
     set_seed(42)
     run_name = config.get_run_name()
     output_dir = config.get_checkpoint_dir(_REPO_ROOT)
+    config.ensure_new(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"训练模式：{config.training_mode()}，输出目录：{output_dir}")
-
-    old_best = output_dir / "best.pt"
-    bak = output_dir / "best_before_retrain.pt"
-    if old_best.exists() and not bak.exists():
-        shutil.copy2(old_best, bak)
-        print(f"已备份旧 best.pt → {bak.name}")
 
     model = PINN_Transformer_Dual().to(config.device)
     print(f"参数量：{count_parameters(model):,}")
@@ -484,8 +478,6 @@ def train(*, skip_diagnose: bool = False) -> None:
     print(f"选模={selection_metric}，早停={es_metric}，patience={es_patience}，可竞争 epoch>={select_from_epoch}（mode={mode}）")
 
     diag_log_path = output_dir / "diagnosis_epoch.jsonl"
-    if diag_log_path.exists():
-        diag_log_path.unlink()
 
     t0 = time.time()
     for epoch in range(1, config.HYPERPARAMS["max_epochs"] + 1):
@@ -722,6 +714,7 @@ def train(*, skip_diagnose: bool = False) -> None:
         f"select_from_epoch={select_from_epoch}"
     )
     print(f"耗时 {time.time() - t0:.1f}s，模型：{output_dir / 'best.pt'}")
+    print(f"预测和评估请加：--run-id {config.HYPERPARAMS['run_id']}")
     print("=" * 70)
 
 
@@ -738,7 +731,9 @@ if __name__ == "__main__":
     parser.add_argument("--skip-diagnose", action="store_true", help="跳过开训诊断（不建议）")
     parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
     parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
+    parser.add_argument("--run-id", type=str, default=None, help="运行编号，默认取当前日期时间；分开训练的对照组应使用同一编号")
     args = parser.parse_args()
+    config.set_run_id(args.run_id if args.run_id is not None else config.new_run_id())
     config.set_train_subset(args.train_fraction, args.subset_seed)
     if sys.platform == "win32":
         try:

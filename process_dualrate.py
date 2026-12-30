@@ -20,15 +20,13 @@ import argparse
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.signal import fftconvolve
 
 from data_process_v2 import butterworth_lowpass, fft_analysis, savgol_smooth
 
@@ -73,7 +71,7 @@ def hampel_filter_fast(
     x = np.asarray(data, dtype=np.float64)
     if len(x) == 0:
         return x.copy()
-    s = pd.Series(x)
+    s = pd.Series(x) if x.ndim == 1 else pd.DataFrame(x)
     med = s.rolling(window_size, center=True, min_periods=1).median()
     abs_dev = (s - med).abs()
     mad = abs_dev.rolling(window_size, center=True, min_periods=1).median()
@@ -141,6 +139,32 @@ def _clamp_fc(fc: float, fs: float, frac: float = 0.45) -> float:
     if fc <= 0:
         raise ValueError(f"fc 必须 > 0, got {fc}")
     return float(min(fc, frac * (fs / 2.0)))
+
+
+@lru_cache(maxsize=8)
+def _history_kernel(fs: float, force: bool) -> np.ndarray:
+    """从单位脉冲提取双向低通及力通道 SG 的等效权重，保留中心两侧各 50 ms。"""
+    cfg = DualProcessConfig()
+    radius = round(0.05 * fs)
+    center = 4 * radius
+    impulse = np.zeros(2 * center + 1)
+    impulse[center] = 1.0
+    if force:
+        h = butterworth_lowpass(impulse, fs, _clamp_fc(cfg.force_butter_fc, fs), cfg.force_butter_order)
+        h = savgol_smooth(h, cfg.force_savgol_window, cfg.force_savgol_poly)
+    else:
+        h = butterworth_lowpass(impulse, fs, _clamp_fc(cfg.vib_butter_fc, fs), cfg.vib_butter_order)
+    return h[center - radius : center + radius + 1, None]
+
+
+def filter_history(raw: np.ndarray, end: int, length: int, fs: float, *, force: bool) -> np.ndarray:
+    """只读取预测起点 end 之前的双通道数据。前 100 ms 用于预热，边界按可用权重归一。"""
+    x = raw[max(0, end - length - round(0.1 * fs)) : end]
+    x = hampel_filter_fast(x)
+    kernel = _history_kernel(fs, force)
+    # 同一卷积作用于常数 1，得到各位置实际参与平滑的权重和。
+    y = fftconvolve(np.column_stack((x, np.ones(len(x)))), kernel, mode="same", axes=0)
+    return y[-length:, :2] / y[-length:, 2:]
 
 
 def _filter_force_1d(x: np.ndarray, fs: float, fc: float, cfg: DualProcessConfig) -> np.ndarray:
@@ -242,6 +266,11 @@ def plot_comparison(
     plots_dir: Path,
 ) -> Path:
     """绘制 c/t 两路（Fc, Ft, Vc, Vt）的时域与频谱滤波前后对比。"""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     plots_dir.mkdir(parents=True, exist_ok=True)
     fs_fc, fs_vib = raw["fs_fc"], raw["fs_vib"]
 

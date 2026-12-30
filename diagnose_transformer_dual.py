@@ -659,9 +659,10 @@ def main() -> None:
         except Exception:
             pass
     config.set_train_subset(args.train_fraction, args.subset_seed)
+    config.set_run_id(config.new_run_id())
     train_loader, val_loader, _, scaler = create_dataloaders_dual()
     model = PINN_Transformer_Dual().to(config.device)
-    report_name = f"diagnosis_preflight{config._subset_run_tag()}.json"
+    report_name = f"diagnosis_preflight{config._subset_run_tag()}{config._run_id_tag()}.json"
     run_preflight(model, train_loader, val_loader, scaler, save_dir=_REPO_ROOT / "results", report_name=report_name)
     print("开训诊断通过。")
 

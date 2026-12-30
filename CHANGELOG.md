@@ -10,6 +10,30 @@
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-30
+
+### 新增
+
+- `process_dualrate.py` 新增 `filter_history()`，对每个窗口的历史输入独立滤波。只读取预测起点之前的原始数据，最多借用此前 100 ms 预热，边界按可用权重归一。
+- `data_loader_dual.py` 新增 `DualWindows`，训练、验证和预测共用同一窗口边界与滤波方式。
+- 新增运行编号 `--run-id`。训练默认取当前日期时间（如 `20261230-035100`），检查点、预测、评估报告和图的名称均带该编号。独立诊断报告自动带日期时间。
+
+### 修复
+
+- 修复输入中的未来信息泄漏。此前力和振动先做整段双向滤波再切窗，预测起点之后的样本会影响历史输入。末值 persistence 基线同步改用历史窗最后一个滤波值。
+- 修复重复运行覆盖旧结果的问题。检查点目录、预测文件、评估报告或对比图目录已存在时报错停止。
+
+### 变更
+
+- **不兼容变更**。`predict_transformer_dual.py`、`evaluate_transformer_dual.py` 和 `plot_exp_vs_baseline_compare.py` 必须指定 `--run-id`。各档位分开训练时应共用同一编号，以便匹配 M0 基线。
+- 运行名和评估报告名加入 `_p0_`，与旧版结果区分。
+- 训练不再生成 `best_before_retrain.pt` 备份，由运行编号和防覆盖检查代替。
+
+### 兼容性说明
+
+- 需要重新训练全部档位。旧版分数使用含未来信息的输入，不能与本版直接比较。`README.md` 中现有的实测结果均为旧版结果。
+- 标签仍为离线平滑力，归一化统计与物理标定流程不变。`DUAL_SCHEMA_VERSION` 仍为 `2`，旧检查点仍可通过 `--checkpoint` 加载，但其训练输入的滤波方式与本版不同。
+
 ## [3.2.0] - 2026-12-23
 
 ### 新增
@@ -160,7 +184,8 @@
 - 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
 
 <!-- v2.0.1 的比较链接以发布标签为端点。 -->
-[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.3.0...HEAD
+[3.3.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/chunchunson/Physic-Transformer/compare/v2.0.1...v3.0.0

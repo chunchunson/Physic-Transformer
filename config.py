@@ -4,6 +4,8 @@ config.py — 物理常数、双速率窗口与训练超参
 
 import json
 import math
+import re
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -184,6 +186,7 @@ HYPERPARAMS = {
     "force_mask_p": FORCE_MASK_P,
     "train_fraction": TRAIN_FRACTION,
     "subset_seed": SUBSET_SEED,
+    "run_id": "",
     "model_arch": MODEL_ARCH,
     "patch_size_fc": PATCH_SIZE_FC,
     "spindle_harmonics": SPINDLE_HARMONICS,
@@ -471,6 +474,30 @@ def _subset_run_tag() -> str:
     return f"_f{frac_txt}_s{subset_seed()}"
 
 
+def new_run_id() -> str:
+    """当前日期时间，如 20261230-035100。"""
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def set_run_id(run_id: str) -> None:
+    """设置本次运行编号。它进入检查点、预测、图和报告的名称。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+        raise ValueError(f"run_id 只能包含字母、数字、下划线和短横线，收到: {run_id!r}")
+    HYPERPARAMS["run_id"] = run_id
+
+
+def _run_id_tag() -> str:
+    run_id = HYPERPARAMS["run_id"]
+    return f"_{run_id}" if run_id else ""
+
+
+def ensure_new(path: Path) -> None:
+    """输出文件或非空目录已存在时停止，避免覆盖之前的结果。"""
+    path = Path(path)
+    if path.is_file() or (path.is_dir() and any(path.iterdir())):
+        raise FileExistsError(f"输出已存在，已停止以免覆盖：{path}（请换 --run-id，或先移走旧结果）")
+
+
 def get_dual_norm_stats_path(data_dir: Path | None = None) -> Path:
     base = Path(data_dir) if data_dir is not None else DUAL_DATA_DIR
     tag = _subset_run_tag()
@@ -482,8 +509,8 @@ def get_dual_norm_stats_path(data_dir: Path | None = None) -> Path:
 def get_run_name(mode: str | None = None) -> str:
     am = resolve_ablation_mode(ablation_mode=mode) if mode is not None else ablation_mode()
     return (
-        f"transformer_dual_v2_{am}_c{CONTEXT_LEN_FC}p{PRED_LEN_FC}_r{VIB_RATIO_MODEL}"
-        f"{_mask_run_tag()}{_subset_run_tag()}{_physics_run_tag(am)}"
+        f"transformer_dual_v2_p0_{am}_c{CONTEXT_LEN_FC}p{PRED_LEN_FC}_r{VIB_RATIO_MODEL}"
+        f"{_mask_run_tag()}{_subset_run_tag()}{_physics_run_tag(am)}{_run_id_tag()}"
     )
 
 
@@ -512,8 +539,8 @@ def get_evaluation_report_path(
         root
         / "results"
         / (
-            f"transformer_evaluation_report_dual_v2_{am}_p{PRED_LEN_FC}"
-            f"{_mask_run_tag()}{_subset_run_tag()}{_physics_run_tag(am)}{infer_tag}.json"
+            f"transformer_evaluation_report_dual_v2_p0_{am}_p{PRED_LEN_FC}"
+            f"{_mask_run_tag()}{_subset_run_tag()}{_physics_run_tag(am)}{_run_id_tag()}{infer_tag}.json"
         )
     )
 

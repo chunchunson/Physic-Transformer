@@ -8,7 +8,7 @@ evaluate_transformer_dual.py — 双速率 c/t 双通道预测评估 + 可视化
   dual_fig3_physical_{file}_tf.png
   dual_fig4_metrics_{file}_{mode}.png（Fc / Ft 并排指标）
   dual_{file}_Fc_{mode}.png / dual_{file}_Ft_{mode}.png
-报告：results/transformer_evaluation_report_dual_{mode}_p{pred}[_lp{λ}].json
+报告：results/transformer_evaluation_report_dual_v2_p0_{am}_p{pred}[_lp{λ}]_{run_id}[_{mode}].json
 """
 
 from __future__ import annotations
@@ -609,6 +609,7 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
     fig_dir = config.get_figures_dir(_REPO_ROOT)
     ckpt_dir = config.get_checkpoint_dir(_REPO_ROOT)
     report_path = config.get_evaluation_report_path(_REPO_ROOT, infer_mode=infer_mode)
+    config.ensure_new(report_path)
     split = load_dual_split()
     split_raw = json.loads(config.DUAL_SPLIT_JSON.read_text(encoding="utf-8"))
     split["test_in_range"] = list(split_raw.get("test_in_range", []))
@@ -856,7 +857,9 @@ def main() -> None:
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
     parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
+    parser.add_argument("--run-id", type=str, required=True, help="训练结束时打印的运行编号")
     args = parser.parse_args()
+    config.set_run_id(args.run_id)
     if args.ablation_mode is not None or args.training_mode is not None:
         config.set_ablation_mode(
             config.resolve_ablation_mode(
