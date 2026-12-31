@@ -176,6 +176,15 @@ class DualPredictor:
                 f"与 {ckpt_ablation} 规范 {spec.get('detach_phys_heads', False)!r} 不一致"
             )
 
+        # 旧检查点没有这些键，按关闭处理。
+        for key, default in (("force_signal_gain", 1.0), ("use_regen", False), ("regen_period_scale", 1.0)):
+            if dual_meta.get(key, default) != spec.get(key, default):
+                raise ValueError(
+                    f"checkpoint dual.{key}={dual_meta.get(key, default)!r} 与 {ckpt_ablation} 规范 {spec.get(key, default)!r} 不一致"
+                )
+        if spec.get("use_regen", False) and dual_meta.get("lambda_regen") is not None and spec.get("lambda_regen_override") is None:
+            config.set_lambda_regen(float(dual_meta["lambda_regen"]))
+
         need_dual_cal = spec["use_phys_loss"] or (ckpt_frac < 1.0)
         cal_copy = None
         if need_dual_cal:
@@ -798,9 +807,11 @@ def main() -> None:
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     parser.add_argument("--split", choices=["val", "test"], default="test")
     parser.add_argument("--file", type=str, default=None)
+    parser.add_argument("--lambda-regen", type=float, default=config.LAMBDA_REGEN, help="须与训练时一致，用于定位 m2r 的运行目录")
     parser.add_argument("--run-id", type=str, required=True, help="训练结束时打印的运行编号")
     args = parser.parse_args()
     config.set_run_id(args.run_id)
+    config.set_lambda_regen(args.lambda_regen)
 
     explicit_ablation: Optional[str] = None
     if args.ablation_mode is not None or args.training_mode is not None:

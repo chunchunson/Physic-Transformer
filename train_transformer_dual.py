@@ -73,6 +73,13 @@ def _compute_loss(
     del tf_ratio
     force_pred, eps_unit, T_unit, epsilon_dot = model(batch, tf_ratio=1.0)
     epsilon_pred_abs = config.eps_phys_from_unit(eps_unit) if eps_unit is not None else None
+    force_regen = regen_mask = None
+    if model.use_regen:
+        force_regen = model.regen_force(batch)
+        valid = batch.get("force_valid")
+        if valid is not None:
+            # 被屏蔽的样本没有历史力，再生关系无定义，不参与残差损失。
+            regen_mask = valid.reshape(-1, 1).expand(-1, force_pred.size(1))
     loss, losses_dict = L_total(
         force_pred=force_pred,
         epsilon_pred=epsilon_pred_abs,
@@ -90,12 +97,14 @@ def _compute_loss(
         force_max=scaler.force_max,
         epsilon_dot=epsilon_dot,
         T_ref_K=batch["T_ref_K"].squeeze(-1) if "T_ref_K" in batch else None,
+        force_regen=force_regen,
+        regen_mask=regen_mask,
     )
     return loss, losses_dict, force_pred
 
 
 def _physics_compliance_score(ld: dict) -> float:
-    return float(ld.get("physics", 0.0)) + float(ld.get("strain", 0.0)) + float(ld.get("temp", 0.0))
+    return float(ld.get("physics", 0.0)) + float(ld.get("strain", 0.0)) + float(ld.get("temp", 0.0)) + float(ld.get("regen", 0.0))
 
 
 def _metric_from_breakdown(ld: dict, metric: str) -> float:
@@ -105,6 +114,7 @@ def _metric_from_breakdown(ld: dict, metric: str) -> float:
 def _phys_to_data_ratio(ld: dict) -> float:
     w_data = float(ld.get("w_data", 0.0))
     w_phys = float(ld.get("w_physics", 0.0)) + float(ld.get("w_strain", 0.0)) + float(ld.get("w_temp", 0.0))
+    w_phys += float(ld.get("w_regen", 0.0))
     return w_phys / max(w_data, 1e-12)
 
 
@@ -119,9 +129,9 @@ def _format_loss_breakdown(ld: dict) -> str:
     ratio = ld.get("phys_to_data_ratio", _phys_to_data_ratio(ld))
     return (
         f"raw[data={ld.get('data', 0):.6f} (Fc={ld.get('data_fc', 0):.6f} Ft={ld.get('data_ft', 0):.6f}) "
-        f"phys={ld.get('physics', 0):.4f} strain={ld.get('strain', 0):.6f} temp={ld.get('temp', 0):.6f}] | "
+        f"phys={ld.get('physics', 0):.4f} strain={ld.get('strain', 0):.6f} temp={ld.get('temp', 0):.6f} regen={ld.get('regen', 0):.6f}] | "
         f"w[data={ld.get('w_data', 0):.6f} phys={ld.get('w_physics', 0):.5f} "
-        f"strain={ld.get('w_strain', 0):.6f} temp={ld.get('w_temp', 0):.6f}] | "
+        f"strain={ld.get('w_strain', 0):.6f} temp={ld.get('w_temp', 0):.6f} regen={ld.get('w_regen', 0):.6f}] | "
         f"phys/data={ratio:.2f} | total={total:.6f}"
     )
 
@@ -311,7 +321,7 @@ def _build_lr_scheduler(optimizer, steps_per_epoch: int):
     return optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def train(*, skip_diagnose: bool = False) -> None:
+def train(*, skip_diagnose: bool = False, seed: int = 42) -> None:
     print("=" * 70)
     print(
         f"PINN-Transformer Dual (c/t 双通道) 训练"
@@ -320,7 +330,7 @@ def train(*, skip_diagnose: bool = False) -> None:
     print("=" * 70)
     config.print_config_dual()
 
-    set_seed(42)
+    set_seed(seed)
     run_name = config.get_run_name()
     output_dir = config.get_checkpoint_dir(_REPO_ROOT)
     config.ensure_new(output_dir)
@@ -344,8 +354,15 @@ def train(*, skip_diagnose: bool = False) -> None:
         run_preflight(model, train_loader, val_loader, scaler, save_dir=output_dir)
 
     steps_per_epoch = max(len(train_loader), 1)
+    param_groups = [{"params": [p for n, p in model.named_parameters() if n != "regen_coef"]}]
+    if model.use_regen:
+        param_groups.append({
+            "params": [model.regen_coef],
+            "lr": config.HYPERPARAMS["lr"] * config.REGEN_LR_SCALE,
+            "weight_decay": 0.0,
+        })
     optimizer = optim.AdamW(
-        model.parameters(),
+        param_groups,
         lr=config.HYPERPARAMS["lr"],
         weight_decay=float(config.HYPERPARAMS.get("weight_decay", 0.0)),
     )
@@ -409,6 +426,7 @@ def train(*, skip_diagnose: bool = False) -> None:
         "val_loss_breakdown": [],
         "tf_ratio_history": [],
         "lr_history": [],
+        "regen_coef_history": [],
         "grad_clip_frac_history": [],
         "best_metric": config.get_selection_metric(),
         "best_epoch": 0,
@@ -448,6 +466,8 @@ def train(*, skip_diagnose: bool = False) -> None:
             "n_train_files": len(train_files_used),
             "train_groups": train_groups_used,
             "train_files": train_files_used,
+            "train_seed": seed,
+            "lambda_regen": config.get_lambda_regen(spec),
             "vib_ratio_model": config.VIB_RATIO_MODEL,
             "force_channels": list(FORCE_CHANNELS),
             "vib_channels": list(VIB_CHANNELS),
@@ -609,6 +629,10 @@ def train(*, skip_diagnose: bool = False) -> None:
         )
         print(f"  train | {_format_loss_breakdown(train_avg_dict)}")
         print(f"  val   | {_format_loss_breakdown(val_dict)}")
+        if model.use_regen:
+            coef = model.regen_coef.detach().cpu().tolist()
+            history["regen_coef_history"].append(coef)
+            print("  regen | " + " ".join(f"a{k + 1}(Fc/Ft)={c[0]:+.3f}/{c[1]:+.3f}" for k, c in enumerate(coef)))
 
         val_phys = _physics_compliance_score(val_dict)
         min_delta = config.HYPERPARAMS["early_stopping_min_delta"]
@@ -731,10 +755,13 @@ if __name__ == "__main__":
     parser.add_argument("--skip-diagnose", action="store_true", help="跳过开训诊断（不建议）")
     parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
     parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
+    parser.add_argument("--seed", type=int, default=42, help="网络初始化和批次顺序的随机种子，不同种子请用不同 --run-id")
+    parser.add_argument("--lambda-regen", type=float, default=config.LAMBDA_REGEN, help="再生残差损失权重，只影响 m2r 和 m2r_badtau")
     parser.add_argument("--run-id", type=str, default=None, help="运行编号，默认取当前日期时间；分开训练的对照组应使用同一编号")
     args = parser.parse_args()
     config.set_run_id(args.run_id if args.run_id is not None else config.new_run_id())
     config.set_train_subset(args.train_fraction, args.subset_seed)
+    config.set_lambda_regen(args.lambda_regen)
     if sys.platform == "win32":
         try:
             sys.stdout.reconfigure(encoding="utf-8")
@@ -752,7 +779,7 @@ if __name__ == "__main__":
             config.set_train_subset(args.train_fraction, args.subset_seed)
             config.set_dual_physics_calibration(None)
             config.set_ablation_mode(am)
-            train(skip_diagnose=args.skip_diagnose)
+            train(skip_diagnose=args.skip_diagnose, seed=args.seed)
     except DiagnosisAbort as exc:
         print(f"\n[DIAG ABORT] {exc}")
         raise SystemExit(1) from exc

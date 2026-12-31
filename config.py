@@ -119,6 +119,14 @@ VIB_RATIO_MODEL: int = 2
 LAMBDA_PHYSICS: float = 0.0002
 LAMBDA_STRAIN: float = 0.001
 LAMBDA_TEMP: float = 0.0001
+# 再生残差损失。它与 L_data 同为归一化力的逐点 MSE，λ 过大会把预测拉向线性延迟关系。
+LAMBDA_REGEN: float = 0.05
+# 延迟项阶数：前 1 转和前 2 转。800 rpm 时两转正好等于 1500 点上下文。
+REGEN_ORDERS: int = 2
+# 再生系数从 0 辨识，量级约 0.1–1，学习率取网络的 10 倍且不做权重衰减。
+REGEN_LR_SCALE: float = 10.0
+# 单窗口力波动归一化后标准差约 0.02–0.04，放大到约 1 再进入网络，输出时按同一倍数缩回。
+FORCE_SIGNAL_GAIN: float = 25.0
 PHYSICS_FIXED_WEIGHTS: bool = True
 # 固定权重从第 1 轮生效，选模不再等到课程开启。
 PHYSICS_CURRICULUM_START: int = 1
@@ -180,6 +188,32 @@ ABLATION_SPECS: dict[str, dict] = {
     },
 }
 
+
+def _regen_family_spec(name: str, **overrides) -> dict:
+    """再生效应对照组。三档共用同一力信号放大倍数，保证比较公平。"""
+    spec = {
+        "ablation_mode": name, "training_mode": "data_driven",
+        "pe_kind": "spindle_harmonics", "anchor_kind": "one_rev", "force_in_channels": 1,
+        "use_phys_ctx": False, "use_phys_heads": False, "use_phys_loss": False,
+        "force_signal_gain": FORCE_SIGNAL_GAIN, "baseline_mode": "m0s",
+    }
+    spec.update(overrides)
+    return spec
+
+
+_REGEN = {"training_mode": "physics_guided", "use_regen": True}
+ABLATION_SPECS.update({
+    spec["ablation_mode"]: spec for spec in (
+        _regen_family_spec("m0s", pe_kind="sinusoidal", anchor_kind="window_mean"),
+        _regen_family_spec("m1s"),
+        _regen_family_spec("m2r", **_REGEN),
+        # 只保留物理分支，关闭再生残差损失。
+        _regen_family_spec("m2r_lr0", **_REGEN, lambda_regen_override=0.0),
+        # 错误物理对照：延迟周期故意取 0.7 转，参数量和损失与 m2r 相同。
+        _regen_family_spec("m2r_badtau", **_REGEN, regen_period_scale=0.7),
+    )
+})
+
 HYPERPARAMS = {
     "training_mode": "physics_guided",
     "ablation_mode": "m2",
@@ -200,6 +234,7 @@ HYPERPARAMS = {
     "lambda_physics": LAMBDA_PHYSICS,
     "lambda_strain": LAMBDA_STRAIN,
     "lambda_temp": LAMBDA_TEMP,
+    "lambda_regen": LAMBDA_REGEN,
     "physics_fixed_weights": PHYSICS_FIXED_WEIGHTS,
     "physics_curriculum_start": PHYSICS_CURRICULUM_START,
     "batch_size": BATCH_SIZE_DUAL,
@@ -421,6 +456,21 @@ def get_ablation_spec(mode: str | None = None) -> dict:
     return dict(ABLATION_SPECS[resolve_ablation_mode(ablation_mode=mode)])
 
 
+def get_lambda_regen(spec: dict | None = None) -> float:
+    """再生残差损失权重。没有再生分支的档位恒为 0。"""
+    spec = get_ablation_spec() if spec is None else spec
+    if not spec.get("use_regen", False):
+        return 0.0
+    override = spec.get("lambda_regen_override")
+    return float(HYPERPARAMS["lambda_regen"] if override is None else override)
+
+
+def set_lambda_regen(value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value < math.inf:
+        raise ValueError("lambda_regen 必须是有限非负数")
+    HYPERPARAMS["lambda_regen"] = float(value)
+
+
 def _effective_lambda_physics(spec: dict, default: float) -> float:
     if spec.get("lambda_physics_override") is not None:
         return float(spec["lambda_physics_override"])
@@ -455,6 +505,8 @@ def get_early_stopping_metric(mode: str | None = None) -> str:
 
 def _physics_run_tag(mode: str) -> str:
     spec = get_ablation_spec(mode)
+    if spec.get("use_regen", False):
+        return f"_lr{get_lambda_regen(spec):g}".replace(".", "p")
     if not spec["use_phys_loss"]:
         return ""
     text = f"{_effective_lambda_physics(spec, LAMBDA_PHYSICS):g}".replace(".", "p")
@@ -562,6 +614,8 @@ def print_config_dual() -> None:
             f"lambda physics={get_lambdas(1)['lambda_physics']:g} "
             f"strain={LAMBDA_STRAIN:g} temp={LAMBDA_TEMP:g}"
         )
+    if get_ablation_spec().get("use_regen", False):
+        print(f"lambda regen={get_lambda_regen():g} period_scale={get_ablation_spec().get('regen_period_scale', 1.0):g}")
 
 
 def print_config() -> None:

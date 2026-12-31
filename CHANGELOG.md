@@ -10,6 +10,26 @@
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-31
+
+### 新增
+
+- 再生效应对照组 `m0s`、`m1s`、`m2r`。三档共用力信号放大 `FORCE_SIGNAL_GAIN = 25`，`m2r` 在 `m1s` 上增加再生延迟分支 `δF(t) ≈ Σ a_k·δF(t − k·τ)`（k = 1、2，τ 为主轴一转），网络只补残差。`a_k` 为 4 个可辨识参数，零初始化。
+- 逐点再生残差损失 `L_regen`，权重 `LAMBDA_REGEN = 0.05`，可用 `--lambda-regen` 调整。
+- 对照档位 `m2r_lr0`（保留物理分支，关闭残差损失）与 `m2r_badtau`（延迟周期故意取 0.7 转）。
+- 训练参数 `--seed`，写入检查点 `dual.train_seed`，默认仍为 42。
+- 开训和逐轮诊断检查 `λ_regen`，训练日志和 `training_history.json` 记录再生系数及再生残差。
+
+### 变更
+
+- 评估报告写入 `train_seed` 和 `lambda_regen`。与基线的训练种子不同时不再给出对比，旧报告没有该字段时不检查。
+- `VERSION` 与文档版本统一。3.3.0 发布时该文件仍为 3.2.1。
+
+### 兼容性说明
+
+- 原有 `m0`、`m1`、`m2` 及其隔离档位的网络、损失和运行名不变。
+- 新档位的评估基线为 `m0s`。新档位尚无完整训练结果。
+
 ## [3.3.0] - 2026-12-30
 
 ### 新增
@@ -184,7 +204,8 @@
 - 初始双速率 Transformer PINN 流程，力采样率 10 kHz，1500 点上下文预测 500 点。包括力–振对齐、稳态提取、滤波、训练、预测和评估。
 
 <!-- v2.0.1 的比较链接以发布标签为端点。 -->
-[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.3.0...HEAD
+[Unreleased]: https://github.com/chunchunson/Physic-Transformer/compare/v3.4.0...HEAD
+[3.4.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.3.0...v3.4.0
 [3.3.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/chunchunson/Physic-Transformer/compare/v3.0.0...v3.1.0

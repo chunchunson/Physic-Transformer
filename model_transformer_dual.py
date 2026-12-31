@@ -71,6 +71,9 @@ class PINN_Transformer_Dual(nn.Module):
         self.use_phys_ctx = spec["use_phys_ctx"]
         self.use_phys_heads = spec["use_phys_heads"]
         self.detach_phys_heads = bool(spec.get("detach_phys_heads", False))
+        self.force_signal_gain = float(spec.get("force_signal_gain", 1.0))
+        self.use_regen = bool(spec.get("use_regen", False))
+        self.regen_period_scale = float(spec.get("regen_period_scale", 1.0))
         self.arch_name = str(config.MODEL_ARCH)
         self.context_len = int(config.CONTEXT_LEN_FC)
         self.pred_len = int(config.PRED_LEN_FC)
@@ -136,6 +139,8 @@ class PINN_Transformer_Dual(nn.Module):
             nn.Sigmoid(),
         ) if self.use_phys_heads else None
         self._init_weights()
+        # 再生系数 [阶数, Fc/Ft]。零初始化且不消耗随机数，m2r 的网络初值与 m1s 完全相同。
+        self.regen_coef = nn.Parameter(torch.zeros(config.REGEN_ORDERS, 2)) if self.use_regen else None
 
     def _init_weights(self) -> None:
         for name, p in self.named_parameters():
@@ -274,6 +279,34 @@ class PINN_Transformer_Dual(nn.Module):
         return (trailing_force.sum(dim=1, keepdim=True, dtype=calc_dtype)
                 / rev_pts[:, None, None]).to(force_ctx.dtype)
 
+    def regen_deviation(self, batch: dict, force_ctx_rel: torch.Tensor) -> torch.Tensor:
+        """再生延迟关系给出的力偏差 Σ a_k·δF(t − k·τ)，τ 为主轴一转。返回 [B, pred_len + 1, 2]。
+
+        第 0 点对应上下文最后一点，其余为预测窗。只读取历史力，τ 只由转速决定。
+        """
+        bs, cl = force_ctx_rel.size(0), self.context_len
+        device, dtype = force_ctx_rel.device, force_ctx_rel.dtype
+        rpm = torch.as_tensor(batch["n_rpm"], device=device, dtype=torch.float32).reshape(-1).expand(bs)
+        fs = batch.get("fs_fc")
+        fs = torch.as_tensor(config.FORCE_FS_HZ if fs is None else fs, device=device, dtype=torch.float32)
+        period = 60.0 * fs.reshape(-1).expand(bs) / rpm * self.regen_period_scale
+        steps = torch.arange(self.pred_len + 1, device=device)
+        out = torch.zeros(bs, self.pred_len + 1, 2, device=device, dtype=dtype)
+        for k in range(self.regen_coef.size(0)):
+            lag = ((k + 1) * period).round().long()
+            index = cl - 1 + steps[None, :] - lag[:, None]
+            # 历史不足或延迟短于预测长度时，该点不使用延迟项。
+            # 800 rpm 两转正好 1500 点，第 0 点会落在 -1，取相邻的首点以免起点跳变。
+            valid = (index >= -1) & (index < cl)
+            past = torch.gather(force_ctx_rel, 1, index.clamp(0, cl - 1)[..., None].expand(-1, -1, 2))
+            out = out + self.regen_coef[k] * past * valid[..., None]
+        return out
+
+    def regen_force(self, batch: dict) -> torch.Tensor:
+        """仅由再生延迟关系给出的归一化力 [B, pred_len, 2]，用于残差损失和独立报告。"""
+        anchor, force_ctx_rel, _, _ = self._resolve_force_state(batch)
+        return anchor + self.regen_deviation(batch, force_ctx_rel)[:, 1:]
+
     def _resolve_edot_kin(self, batch: dict, device, dtype) -> torch.Tensor:
         if batch.get("edot_kin") is not None:
             return torch.as_tensor(batch["edot_kin"], device=device, dtype=dtype).reshape(-1)
@@ -288,16 +321,22 @@ class PINN_Transformer_Dual(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         del tf_ratio
         effective_anchor, force_ctx_rel, last_rel, _ = self._resolve_force_state(batch)
-        memory = self._encode_memory(batch, effective_anchor, force_ctx_rel)
+        gain = self.force_signal_gain
+        memory = self._encode_memory(batch, effective_anchor, force_ctx_rel * gain)
         steps = (torch.arange(self.n_pred_patches, device=memory.device) + 1) * self.patch_size
-        endpoints = torch.cat([last_rel, effective_anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
+        endpoints = torch.cat([last_rel * gain, effective_anchor], dim=-1).expand(-1, self.n_pred_patches, -1)
         queries = torch.cat([endpoints, self._patch_conditions(batch, steps)], dim=-1)
         y = self.norm(self.force_decoder(self.tgt_embed(queries), memory))
 
-        knots = torch.cat([last_rel, self.head_force(y)], dim=1)
+        regen = self.regen_deviation(batch, force_ctx_rel) if self.use_regen else None
+        # 有再生分支时网络只补残差，起点仍与历史末点连续。
+        start_rel = last_rel if regen is None else last_rel - regen[:, :1]
+        knots = torch.cat([start_rel, self.head_force(y) / gain], dim=1)
         force_delta = F.interpolate(knots.transpose(1, 2), size=self.pred_len + 1,
                                     mode="linear", align_corners=True).transpose(1, 2)[:, 1:, :]
         force_pred = effective_anchor + force_delta
+        if regen is not None:
+            force_pred = force_pred + regen[:, 1:]
         if not self.use_phys_heads:
             return force_pred, None, None, None
         y_phys = y.detach() if self.detach_phys_heads else y

@@ -181,6 +181,11 @@ def check_lambda_schedule() -> List[Check]:
     lam_on = config.get_lambdas(start + 1)
     phys0 = float(lam0["lambda_physics"])
     phys_on = float(lam_on["lambda_physics"])
+    if spec.get("use_regen", False):
+        expected = float(config.HYPERPARAMS["lambda_regen"]) if spec.get("lambda_regen_override") is None else 0.0
+        zero = all(float(lam0[k]) == 0.0 for k in ("lambda_physics", "lambda_strain", "lambda_temp"))
+        return [_check("lambda_regen", zero and config.get_lambda_regen(spec) == expected,
+                       f"再生档位 λ_regen={config.get_lambda_regen(spec):g}，其余物理 λ 为 0")]
     if not use_phys_loss:
         all_zero = all(
             float(lam[k]) == 0.0 for lam in (lam0, lam_on) for k in ("lambda_physics", "lambda_strain", "lambda_temp")
@@ -397,6 +402,7 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
         force_max=scaler.force_max,
         epsilon_dot=edot,
         T_ref_K=b0["T_ref_K"].squeeze(-1) if "T_ref_K" in b0 else None,
+        force_regen=model.regen_force(b0) if model.use_regen else None,
     )
     if not bool(torch.isfinite(loss).item()):
         model.train(was_training)
@@ -430,6 +436,8 @@ def check_backward(model, batch: dict, scaler) -> List[Check]:
         for head, key in (("head_eps", "lambda_strain"), ("head_t", "lambda_temp")):
             if lam["lambda_physics"] > 0 or lam[key] > 0:
                 required.extend([f"{head}.0.weight", f"{head}.2.weight"])
+    if model.use_regen:
+        required.append("regen_coef")
     for branch in ("c", "t"):
         required.extend([
             f"force_patch_{branch}.patch_conv.weight", f"force_patch_{branch}.local_conv.weight",
@@ -561,9 +569,14 @@ def check_epoch_health(
         tot = float(ld.get("total", float("nan")))
         out.append(_check(f"epoch_{name}_finite", np.isfinite(tot), f"{name} total={tot}"))
 
+    if spec.get("use_regen", False):
+        w_regen, lam_regen = float(train_ld.get("w_regen", 0.0)), config.get_lambda_regen(spec)
+        out.append(_check("epoch_regen_weight", (w_regen > 0.0) == (lam_regen > 0.0),
+                          f"ep{epoch} w_regen={w_regen:.3g}，λ_regen={lam_regen:g}"))
+
     w_phys = float(train_ld.get("w_physics", 0.0))
     if not use_phys_loss:
-        out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"data_driven w_physics={w_phys}（应为 0）"))
+        out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"{spec['ablation_mode']} w_physics={w_phys}（应为 0）"))
     elif expected_lp_zero:
         out.append(_check("epoch_phys_weight_zero", abs(w_phys) < 1e-12, f"ep{epoch} w_physics={w_phys}（应为 0）"))
     elif bool(config.HYPERPARAMS.get("physics_fixed_weights", False)) or epoch > start:

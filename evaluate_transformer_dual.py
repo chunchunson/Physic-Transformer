@@ -531,9 +531,13 @@ def _summarize_rollout_subset(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"n_files": len(rows), "leads": leads_out}
 
 
+def _baseline_mode() -> str:
+    return str(config.get_ablation_spec().get("baseline_mode", "m0"))
+
+
 def _load_baseline_report(infer_mode: str = "tf") -> Optional[Dict[str, Any]]:
-    """严格读取同一推理模式下的 M0 纯黑箱基线报告（绝不跨模式回退到 tf）。"""
-    path = config.get_evaluation_report_path(_REPO_ROOT, mode="m0", infer_mode=infer_mode)
+    """严格读取同一推理模式下的纯黑箱基线报告（再生对照组用 m0s，其余用 m0，绝不跨模式回退到 tf）。"""
+    path = config.get_evaluation_report_path(_REPO_ROOT, mode=_baseline_mode(), infer_mode=infer_mode)
     if not path.exists():
         return None
     with open(path, encoding="utf-8") as f:
@@ -547,7 +551,7 @@ def _compare_with_baseline(
 ) -> Dict[str, Any]:
     if baseline is None:
         return {"available": False, "infer_mode": infer_mode}
-    if baseline.get("ablation_mode") not in (None, "m0"):
+    if baseline.get("ablation_mode") not in (None, _baseline_mode()):
         return {"available": False, "infer_mode": infer_mode}
     cur_frac = float(report.get("train_fraction", 1.0))
     base_frac = float(baseline.get("train_fraction", 1.0))
@@ -559,6 +563,9 @@ def _compare_with_baseline(
         if report.get("train_groups") is not None and baseline.get("train_groups") is not None:
             if list(report["train_groups"]) != list(baseline["train_groups"]):
                 return {"available": False, "infer_mode": infer_mode, "reason": "train_groups_mismatch"}
+    seeds = report.get("train_seed"), baseline.get("train_seed")
+    if None not in seeds and seeds[0] != seeds[1]:
+        return {"available": False, "infer_mode": infer_mode, "reason": "train_seed_mismatch"}
     cur_keys = sorted((report.get("files") or {}).keys())
     base_keys = sorted((baseline.get("files") or {}).keys())
     if not cur_keys or cur_keys != base_keys:
@@ -767,7 +774,7 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
         report["selection_rule"] = history.get("selection_rule")
         if isinstance(history.get("dual"), dict):
             dual_hist = history["dual"]
-            for key in ("n_train_groups", "n_train_files", "train_groups"):
+            for key in ("n_train_groups", "n_train_files", "train_groups", "train_seed", "lambda_regen"):
                 if key in dual_hist and dual_hist[key] is not None:
                     report[key] = dual_hist[key]
     else:
@@ -838,14 +845,14 @@ def run_evaluation(infer_mode: str = "tf") -> Dict[str, Any]:
             delta_txt = " | ".join(
                 f"{lk}: ΔRMSE={_fmt(v.get('mean_RMSE_delta'))}" for lk, v in bm.items()
             )
-            print(f"  [vs M0 rollout] {delta_txt}")
+            print(f"  [vs {_baseline_mode().upper()} rollout] {delta_txt}")
         elif isinstance(bm, dict):
             print(
-                f"  [vs M0 {infer_mode}] ΔRMSE={_fmt(bm.get('mean_RMSE_delta'))} | "
+                f"  [vs {_baseline_mode().upper()} {infer_mode}] ΔRMSE={_fmt(bm.get('mean_RMSE_delta'))} | "
                 f"ΔR²={_fmt(bm.get('mean_R2_delta'))}"
             )
     else:
-        print(f"  [vs M0 {infer_mode}] 尚未有同模式 M0 报告（可先训/评 M0 对照组）")
+        print(f"  [vs {_baseline_mode().upper()} {infer_mode}] 尚未有同模式基线报告（可先训练并评估基线档位）")
     return report
 
 
@@ -857,9 +864,11 @@ def main() -> None:
     parser.add_argument("--mode", choices=["tf", "rollout", "cold_start"], default="tf")
     parser.add_argument("--train-fraction", type=float, default=config.TRAIN_FRACTION)
     parser.add_argument("--subset-seed", type=int, default=config.SUBSET_SEED)
+    parser.add_argument("--lambda-regen", type=float, default=config.LAMBDA_REGEN, help="须与训练时一致，用于定位 m2r 的运行目录")
     parser.add_argument("--run-id", type=str, required=True, help="训练结束时打印的运行编号")
     args = parser.parse_args()
     config.set_run_id(args.run_id)
+    config.set_lambda_regen(args.lambda_regen)
     if args.ablation_mode is not None or args.training_mode is not None:
         config.set_ablation_mode(
             config.resolve_ablation_mode(

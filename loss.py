@@ -218,6 +218,19 @@ def L_physics(
 
 
 # ============================================================================
+# L_regen：再生延迟残差（逐点，与 L_data 同为归一化空间 MSE）
+# ============================================================================
+
+def L_regen(force_pred, force_regen, loss_mask=None):
+    """约束预测力满足 δF(t) ≈ Σ a_k·δF(t − k·τ)。
+
+    预测力 = 再生力 + 网络残差，所以该项等价于限制网络残差的大小；
+    系数 a_k 主要由 L_data 辨识。
+    """
+    return L_data(force_pred, force_regen, loss_mask)
+
+
+# ============================================================================
 # L_strain：应变约束项（Oxley 参考应变，保持原有逻辑不变）
 # ============================================================================
 
@@ -299,8 +312,10 @@ def L_total(
     T_ref_K=None,
     n_rpm=None,
     v_f_mm_min=None,
+    force_regen=None,
+    regen_mask=None,
 ):
-    """L_total = λ₁·L_data + λ₂·L_physics + λ₃·L_strain + λ₄·L_temp。"""
+    """L_total = λ₁·L_data + λ₂·L_physics + λ₃·L_strain + λ₄·L_temp + λ₅·L_regen。"""
     lambdas = config.get_lambdas(epoch=epoch)
     lambda_data = lambdas["lambda_data"]
     lambda_physics = lambdas["lambda_physics"]
@@ -348,11 +363,21 @@ def L_total(
     else:
         loss_temp = torch.tensor(0.0, device=force_pred.device)
 
+    lambda_regen = config.get_lambda_regen()
+    if force_regen is not None:
+        mask = regen_mask if loss_mask is None else loss_mask if regen_mask is None else loss_mask & regen_mask
+        loss_regen = L_regen(force_pred, force_regen, mask)
+    elif lambda_regen > 0:
+        raise ValueError("启用 L_regen 时必须提供 force_regen")
+    else:
+        loss_regen = torch.tensor(0.0, device=force_pred.device)
+
     w_data_t = lambda_data * loss_data
     w_physics_t = lambda_physics * loss_physics
     w_strain_t = lambda_strain * loss_strain
     w_temp_t = lambda_temp_range * loss_temp
-    loss = w_data_t + w_physics_t + w_strain_t + w_temp_t
+    w_regen_t = lambda_regen * loss_regen
+    loss = w_data_t + w_physics_t + w_strain_t + w_temp_t + w_regen_t
 
     losses_dict = {
         "total": loss.item(),
@@ -362,10 +387,12 @@ def L_total(
         "physics": loss_physics.item(),
         "strain": loss_strain.item(),
         "temp": loss_temp.item(),
+        "regen": loss_regen.item(),
         "w_data": w_data_t.item(),
         "w_physics": w_physics_t.item(),
         "w_strain": w_strain_t.item(),
         "w_temp": w_temp_t.item(),
+        "w_regen": w_regen_t.item(),
     }
     return loss, losses_dict
 
